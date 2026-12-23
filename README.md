@@ -4,8 +4,8 @@ Aplicación web de punto de venta, inventario, compras, combos, cuentas por cobr
 
 ## Usar en línea
 
-- **Aplicación:** https://lialiss.github.io/garpoz-app/
-- **Página de descarga e instalación:** https://lialiss.github.io/garpoz-app/descargar.html
+- **Aplicación:** https://lialisss.github.io/garpoz-app/
+- **Página de descarga e instalación:** https://lialisss.github.io/garpoz-app/descargar.html
 - **Repositorio:** https://github.com/LiaLissS/garpoz-app
 
 La app funciona en computadora, tablet y teléfono. En el teléfono se puede instalar como app (PWA) desde el menú del navegador (“Instalar aplicación” o “Agregar a pantalla de inicio”).
