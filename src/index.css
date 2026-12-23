@@ -1,0 +1,114 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #003661;
+  --color-on-primary: #FFFFFF;
+  --color-primary-container: #1B4D7E;
+  --color-on-primary-container: #93BEF6;
+  --color-primary-95: #EAF1FF;
+  --color-secondary: #515F74;
+  --color-on-secondary: #FFFFFF;
+  --color-secondary-container: #D5E3FC;
+  --color-on-secondary-container: #57657A;
+  --color-tertiary: #5A2500;
+  --color-tertiary-container: #7D3600;
+  --color-on-tertiary-container: #FFA673;
+  --color-error: #BF0715;
+  --color-on-error: #FFFFFF;
+  --color-error-container: #FFDAD6;
+  --color-on-error-container: #93000B;
+  --color-success: #006D30;
+  --color-on-success: #FFFFFF;
+  --color-success-container: #95F8A7;
+  --color-on-success-container: #00210A;
+  --color-success-95: #C5FFCA;
+  --color-warning: #904D00;
+  --color-on-warning: #FFFFFF;
+  --color-warning-container: #FFDCC3;
+  --color-on-warning-container: #2F1500;
+  --color-info: #006398;
+  --color-info-container: #CCE5FF;
+  --color-on-info-container: #001D31;
+  --color-surface: #F9F9FE;
+  --color-surface-dim: #D9DADE;
+  --color-surface-bright: #F9F9FE;
+  --color-surface-container-lowest: #FFFFFF;
+  --color-surface-container-low: #F3F3F8;
+  --color-surface-container: #EDEDF2;
+  --color-surface-container-high: #E8E8EC;
+  --color-surface-container-highest: #E2E2E7;
+  --color-on-surface: #1A1C1F;
+  --color-surface-variant: #DEE2EC;
+  --color-on-surface-variant: #42474F;
+  --color-outline: #727780;
+  --color-outline-variant: #C2C7D0;
+  --color-inverse-surface: #2F3034;
+  --color-inverse-on-surface: #F0F0F5;
+
+  --font-display: "Alata", sans-serif;
+  --font-headline: "Alata", sans-serif;
+  --font-title: "Instrument Sans", sans-serif;
+  --font-body: "Instrument Sans", sans-serif;
+  --font-label: "Instrument Sans", sans-serif;
+  --font-mono: "Source Code Pro", monospace;
+
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+  --spacing-section: 40px;
+  --spacing-page-margin: 20px;
+}
+
+:root {
+  font-family: "Instrument Sans", sans-serif;
+  color: #1A1C1F;
+  background: #F9F9FE;
+}
+body { margin: 0; min-width: 320px; background: #F9F9FE; }
+#root { min-height: 100vh; }
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+/* GarPoz type tokens */
+.text-display-lg { font-size: 40px; line-height: 46px; letter-spacing: -0.5px; font-weight: 400; }
+.text-headline-lg { font-size: 28px; line-height: 34px; letter-spacing: -0.2px; font-weight: 400; }
+.text-headline-md { font-size: 22px; line-height: 28px; letter-spacing: 0; font-weight: 400; }
+.text-title-lg { font-size: 18px; line-height: 24px; letter-spacing: 0; font-weight: 600; }
+.text-title-md { font-size: 15px; line-height: 20px; letter-spacing: 0; font-weight: 600; }
+.text-body-lg { font-size: 15px; line-height: 22px; letter-spacing: 0; font-weight: 400; }
+.text-body-md { font-size: 14px; line-height: 20px; letter-spacing: 0; font-weight: 400; }
+.text-label-lg { font-size: 14px; line-height: 18px; letter-spacing: 0.1px; font-weight: 600; }
+.text-label-md { font-size: 12px; line-height: 16px; letter-spacing: 0.2px; font-weight: 600; }
+.text-label-sm { font-size: 12px; line-height: 14px; letter-spacing: 0.3px; font-weight: 600; }
+.text-mono-md { font-size: 13px; line-height: 18px; letter-spacing: 0; font-weight: 500; }
+.text-mono-sm { font-size: 12px; line-height: 16px; letter-spacing: 0; font-weight: 500; }
+
+/* Alertas emergentes (toasts) */
+@keyframes garpoz-toast-in {
+  from { opacity: 0; transform: translateX(24px) scale(0.98); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
+}
+.garpoz-toast { animation: garpoz-toast-in 180ms ease-out; }
+@media (prefers-reduced-motion: reduce) { .garpoz-toast { animation: none; } }
+
+/* Pestañas tipo carpeta: sin barra de desplazamiento visible */
+.garpoz-tabs { scrollbar-width: none; }
+.garpoz-tabs::-webkit-scrollbar { display: none; }

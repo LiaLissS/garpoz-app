@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#003661" />
+  <title>Descargar GarPoz — Punto de venta</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link href="https://fonts.googleapis.com/css2?family=Alata&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --primary: #003661;
+      --primary-container: #1B4D7E;
+      --primary-soft: #EAF1FF;
+      --success: #006D30;
+      --surface: #F9F9FE;
+      --surface-low: #F3F3F8;
+      --surface-container: #EDEDF2;
+      --outline: #C2C7D0;
+      --on-surface: #1A1C1F;
+      --on-surface-variant: #42474F;
+      --warning: #904D00;
+      --warning-soft: #FFDCC3;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-width: 320px;
+      background: var(--surface);
+      color: var(--on-surface);
+      font-family: "Instrument Sans", system-ui, -apple-system, Segoe UI, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; }
+    .wrap { width: 100%; max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+    header.top {
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(255,255,255,0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--outline);
+    }
+    .top-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 68px; }
+    .brand { display: flex; align-items: center; gap: 12px; text-decoration: none; }
+    .brand img { width: 40px; height: 40px; object-fit: contain; }
+    .brand strong { font-family: "Alata", sans-serif; font-size: 24px; font-weight: 400; color: var(--primary); letter-spacing: 0; }
+    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 10px 16px; border-radius: 8px; border: 1px solid var(--outline);
+      background: #fff; color: var(--on-surface); text-decoration: none;
+      font-weight: 600; font-size: 14px; cursor: pointer; transition: background .15s ease, opacity .15s ease, transform .15s ease;
+    }
+    .btn:hover { background: var(--surface-container); }
+    .btn.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .btn.primary:hover { background: var(--primary-container); }
+    .btn.success { background: var(--success); color: #fff; border-color: var(--success); }
+    .btn.success:hover { opacity: .9; }
+    .btn.ghost { background: transparent; }
+    .btn.lg { padding: 13px 20px; font-size: 15px; }
+    .btn[hidden] { display: none; }
+
+    .hero { padding: 56px 0 24px; }
+    .hero-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 40px; align-items: center; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      background: var(--primary-soft); color: var(--primary);
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: .2px;
+    }
+    h1 { font-family: "Alata", sans-serif; font-weight: 400; font-size: clamp(34px, 5vw, 52px); line-height: 1.1; margin: 18px 0 14px; color: var(--on-surface); }
+    h1 span { color: var(--primary); }
+    .lead { font-size: 17px; color: var(--on-surface-variant); max-width: 56ch; margin: 0 0 26px; }
+    .hero-cta { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+    .hero-note { font-size: 13px; color: var(--on-surface-variant); margin: 0; }
+    .device-pill { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--primary); background: #fff; border: 1px solid var(--outline); border-radius: 999px; padding: 6px 12px; margin-bottom: 16px; }
+
+    .phone-preview {
+      background: linear-gradient(145deg, #EAF1FF, #F9F9FE 55%, #FFF6EC);
+      border: 1px solid var(--outline); border-radius: 22px; padding: 26px;
+      display: flex; justify-content: center;
+    }
+    .phone {
+      width: min(100%, 250px); background: #fff; border: 8px solid #1A1C1F; border-radius: 34px;
+      box-shadow: 0 24px 50px rgba(0,54,97,.18); overflow: hidden;
+    }
+    .phone-screen { background: var(--surface); min-height: 420px; padding: 18px 14px; }
+    .phone-head { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+    .phone-head img { width: 28px; height: 28px; }
+    .phone-head strong { font-family: "Alata", sans-serif; font-size: 18px; font-weight: 400; color: var(--primary); }
+    .phone-card { background: #fff; border: 1px solid var(--outline); border-radius: 12px; padding: 12px; margin-bottom: 10px; }
+    .phone-card small { display: block; font-size: 11px; color: var(--on-surface-variant); margin-bottom: 4px; }
+    .phone-card b { font-size: 20px; color: var(--on-surface); }
+    .phone-card.green b { color: var(--success); }
+    .phone-row { display: flex; gap: 8px; }
+    .phone-row .phone-card { flex: 1; }
+    .phone-bar { height: 8px; border-radius: 99px; background: var(--surface-container); overflow: hidden; margin-top: 8px; }
+    .phone-bar span { display: block; height: 100%; border-radius: 99px; background: var(--primary); }
+    .phone-bar.ok span { background: var(--success); }
+
+    section.options { padding: 26px 0 20px; }
+    .section-title { font-family: "Alata", sans-serif; font-weight: 400; font-size: 28px; margin: 0 0 8px; }
+    .section-sub { color: var(--on-surface-variant); margin: 0 0 22px; }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+    .card {
+      background: #fff; border: 1px solid var(--outline); border-radius: 14px; padding: 22px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .card.featured { border-color: var(--primary); box-shadow: 0 10px 30px rgba(0,54,97,.08); }
+    .card-icon {
+      width: 44px; height: 44px; border-radius: 12px; display: flex; align-items: center; justify-content: center;
+      background: var(--primary-soft); color: var(--primary); font-size: 22px;
+    }
+    .card h3 { margin: 0; font-size: 18px; }
+    .card p { margin: 0; color: var(--on-surface-variant); font-size: 14px; }
+    .card ol, .card ul { margin: 0; padding-left: 18px; color: var(--on-surface-variant); font-size: 14px; display: flex; flex-direction: column; gap: 6px; }
+    .card .spacer { flex: 1; }
+    .card .btn { width: 100%; }
+    .tag { display: inline-flex; align-items: center; width: fit-content; font-size: 11px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase; padding: 4px 9px; border-radius: 999px; background: var(--warning-soft); color: var(--warning); }
+    .tag.blue { background: var(--primary-soft); color: var(--primary); }
+    .tag.green { background: #C5FFCA; color: #00210A; }
+
+    .steps { margin-top: 28px; background: #fff; border: 1px solid var(--outline); border-radius: 14px; padding: 24px; }
+    .steps h3 { margin: 0 0 14px; font-size: 18px; }
+    .steps-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .step { display: flex; gap: 12px; }
+    .step-num {
+      flex: 0 0 28px; width: 28px; height: 28px; border-radius: 999px; background: var(--primary); color: #fff;
+      display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700;
+    }
+    .step h4 { margin: 0 0 3px; font-size: 14px; }
+    .step p { margin: 0; font-size: 13px; color: var(--on-surface-variant); }
+    code { font-family: "Source Code Pro", monospace; font-size: 12px; background: var(--surface-low); border: 1px solid var(--outline); border-radius: 5px; padding: 1px 5px; }
+
+    .share-box {
+      margin-top: 16px; background: var(--primary-soft); border: 1px solid #B9D1F5; border-radius: 14px; padding: 18px 20px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .share-box p { margin: 0; font-size: 14px; color: var(--primary); }
+    .share-box strong { display: block; font-size: 15px; }
+    .share-url { font-family: "Source Code Pro", monospace; font-size: 13px; word-break: break-all; }
+
+    footer { border-top: 1px solid var(--outline); margin-top: 44px; padding: 22px 0 34px; color: var(--on-surface-variant); font-size: 13px; }
+    .footer-inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    footer a { color: var(--primary); font-weight: 600; text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+
+    @media (max-width: 900px) {
+      .hero-grid { grid-template-columns: 1fr; gap: 28px; }
+      .phone-preview { order: -1; padding: 18px; }
+      .cards { grid-template-columns: 1fr; }
+      .steps-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .hero { padding: 32px 0 10px; }
+      .top-actions .hide-sm { display: none; }
+      .brand strong { font-size: 20px; }
+      .phone-preview { display: none; }
+      .steps { padding: 18px; }
+      .btn.lg { width: 100%; }
+      .hero-cta { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a class="brand" href="./">
+        <img src="./garpoz-logo.png" alt="GarPoz" />
+        <strong>GarPoz</strong>
+      </a>
+      <div class="top-actions">
+        <a class="btn ghost hide-sm" href="https://github.com/LiaLissS/garpoz-app" target="_blank" rel="noreferrer">Ver en GitHub</a>
+        <a class="btn primary" href="./">Abrir la app</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap hero-grid">
+        <div>
+          <span class="eyebrow">Punto de venta e inventario</span>
+          <h1>Lleva <span>GarPoz</span> a tu laptop y a tu teléfono</h1>
+          <p class="lead">Usa la aplicación directamente en línea desde cualquier dispositivo o descarga el proyecto completo para instalarlo en tu computadora. En el teléfono puedes agregarla a tu pantalla de inicio como una app.</p>
+          <div class="device-pill" id="devicePill">Detectando dispositivo…</div>
+          <div class="hero-cta">
+            <a class="btn primary lg" href="./">Abrir GarPoz ahora</a>
+            <button class="btn success lg" id="installBtn" type="button" hidden>Instalar en este dispositivo</button>
+            <a class="btn lg" href="https://github.com/LiaLissS/garpoz-app/archive/refs/heads/main.zip" target="_blank" rel="noreferrer">Descargar proyecto (ZIP)</a>
+          </div>
+          <p class="hero-note">El botón de instalación aparece cuando el navegador lo permite (Chrome, Edge o Android). En iPhone/iPad usa “Agregar a pantalla de inicio” desde Safari.</p>
+        </div>
+
+        <div class="phone-preview" aria-hidden="true">
+          <div class="phone">
+            <div class="phone-screen">
+              <div class="phone-head">
+                <img src="./garpoz-logo.png" alt="" />
+                <strong>GarPoz</strong>
+              </div>
+              <div class="phone-card">
+                <small>Ventas de hoy</small>
+                <b>$1,204.00</b>
+                <div class="phone-bar"><span style="width: 78%"></span></div>
+              </div>
+              <div class="phone-row">
+                <div class="phone-card green">
+                  <small>Tickets</small>
+                  <b>7</b>
+                </div>
+                <div class="phone-card">
+                  <small>Por cobrar</small>
+                  <b>$141.00</b>
+                </div>
+              </div>
+              <div class="phone-card">
+                <small>Stock bajo</small>
+                <b>2 productos</b>
+                <div class="phone-bar ok"><span style="width: 42%"></span></div>
+              </div>
+              <div class="phone-card">
+                <small>Combos activos</small>
+                <b>2</b>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="options">
+      <div class="wrap">
+        <h2 class="section-title">Elige cómo usarlo</h2>
+        <p class="section-sub">La misma aplicación funciona en computadora, tablet y teléfono. Tus datos se guardan en el navegador de cada dispositivo.</p>
+
+        <div class="cards">
+          <article class="card featured">
+            <div class="card-icon">💻</div>
+            <span class="tag blue">Recomendado en laptop / PC</span>
+            <h3>Usar en línea</h3>
+            <p>Abre GarPoz en el navegador sin instalar nada. Ideal para la caja o mostrador; puedes crear un acceso directo en el escritorio.</p>
+            <ul>
+              <li>Sin descargas ni configuración</li>
+              <li>Funciona en Windows, Mac y Linux</li>
+              <li>Se actualiza automáticamente</li>
+            </ul>
+            <div class="spacer"></div>
+            <a class="btn primary" href="./">Abrir la aplicación</a>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">📱</div>
+            <span class="tag green">Teléfono / Tablet</span>
+            <h3>Instalar como app</h3>
+            <p>Agrega GarPoz a la pantalla de inicio de tu teléfono para abrirla a pantalla completa, como cualquier otra app.</p>
+            <ol>
+              <li><strong>Android (Chrome):</strong> menú ⋮ → “Instalar aplicación” o “Agregar a pantalla de inicio”.</li>
+              <li><strong>iPhone (Safari):</strong> Compartir → “Agregar a pantalla de inicio”.</li>
+              <li>También puedes descargar el ZIP y abrirlo cuando quieras.</li>
+            </ol>
+            <div class="spacer"></div>
+            <button class="btn success" id="installBtn2" type="button" hidden>Instalar app</button>
+            <a class="btn primary" href="./">Abrir en este dispositivo</a>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">⬇️</div>
+            <span class="tag">Para desarrollar / copia local</span>
+            <h3>Descargar el proyecto</h3>
+            <p>Descarga el código fuente completo desde GitHub en tu laptop o teléfono y ejecútalo localmente con Node.js.</p>
+            <ol>
+              <li>Descarga el archivo ZIP.</li>
+              <li>Descomprímelo y abre la carpeta.</li>
+              <li>Ejecuta <code>npm install</code> y luego <code>npm run dev</code>.</li>
+            </ol>
+            <div class="spacer"></div>
+            <a class="btn" href="https://github.com/LiaLissS/garpoz-app/archive/refs/heads/main.zip" target="_blank" rel="noreferrer">Descargar ZIP del proyecto</a>
+            <a class="btn ghost" href="https://github.com/LiaLissS/garpoz-app" target="_blank" rel="noreferrer">Abrir repositorio en GitHub</a>
+          </article>
+        </div>
+
+        <div class="steps">
+          <h3>¿Cómo empezar en 3 pasos?</h3>
+          <div class="steps-grid">
+            <div class="step">
+              <div class="step-num">1</div>
+              <div>
+                <h4>Abre la aplicación</h4>
+                <p>Entra desde el botón “Abrir GarPoz ahora”. Ya viene con datos de ejemplo para probar ventas, inventario y reportes.</p>
+              </div>
+            </div>
+            <div class="step">
+              <div class="step-num">2</div>
+              <div>
+                <h4>Instálala en tu teléfono (opcional)</h4>
+                <p>En Android usa el menú del navegador; en iPhone usa Compartir → Agregar a pantalla de inicio. Se abrirá como app independiente.</p>
+              </div>
+            </div>
+            <div class="step">
+              <div class="step-num">3</div>
+              <div>
+                <h4>Guarda el proyecto en tu laptop</h4>
+                <p>Descarga el ZIP desde GitHub para tener una copia del código, o clónalo con <code>git clone</code> si vas a modificarlo.</p>
+              </div>
+            </div>
+            <div class="step">
+              <div class="step-num">4</div>
+              <div>
+                <h4>Configura tu impresora y formato</h4>
+                <p>Dentro de la app entra a Configuración para ajustar tus datos fiscales, logo, IVA y formato HTML del ticket.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="share-box">
+          <p>
+            <strong>Comparte esta página con tu equipo</strong>
+            Abre este mismo enlace desde cualquier laptop o teléfono:
+            <span class="share-url" id="shareUrl">https://lialiss.github.io/garpoz-app/descargar.html</span>
+          </p>
+          <button class="btn primary" id="shareBtn" type="button">Copiar enlace / Compartir</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <span>GarPoz · Punto de venta e inventario</span>
+      <span>
+        <a href="./">Abrir app</a> ·
+        <a href="https://github.com/LiaLissS/garpoz-app" target="_blank" rel="noreferrer">GitHub</a> ·
+        <a href="https://github.com/LiaLissS/garpoz-app/archive/refs/heads/main.zip" target="_blank" rel="noreferrer">Descargar ZIP</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var ua = navigator.userAgent || ''
+      var isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+      var isAndroid = /Android/i.test(ua)
+      var isMobile = isIOS || isAndroid || /Mobi/i.test(ua)
+      var isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true
+      var pill = document.getElementById('devicePill')
+      if (isStandalone) pill.textContent = '✓ GarPoz ya está instalada en este dispositivo'
+      else if (isIOS) pill.textContent = '📱 Estás en iPhone / iPad — puedes agregarla a tu pantalla de inicio'
+      else if (isAndroid) pill.textContent = '📱 Estás en Android — puedes instalarla como app'
+      else if (isMobile) pill.textContent = '📱 Estás en un dispositivo móvil — puedes agregarla a tu pantalla de inicio'
+      else pill.textContent = '💻 Estás en computadora — ábrela en línea o descarga el proyecto'
+
+      var deferredPrompt = null
+      var installBtns = [document.getElementById('installBtn'), document.getElementById('installBtn2')]
+      window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault()
+        deferredPrompt = e
+        installBtns.forEach(function (b) { if (b) b.hidden = false })
+      })
+      installBtns.forEach(function (b) {
+        if (!b) return
+        b.addEventListener('click', function () {
+          if (!deferredPrompt) return
+          deferredPrompt.prompt()
+          deferredPrompt.userChoice.finally(function () {
+            deferredPrompt = null
+            installBtns.forEach(function (x) { if (x) x.hidden = true })
+          })
+        })
+      })
+      window.addEventListener('appinstalled', function () {
+        installBtns.forEach(function (x) { if (x) x.hidden = true })
+        pill.textContent = '✓ GarPoz instalada en este dispositivo'
+      })
+
+      var url = 'https://lialiss.github.io/garpoz-app/descargar.html'
+      var shareEl = document.getElementById('shareUrl')
+      if (location.protocol.indexOf('http') === 0) {
+        url = location.href
+        if (shareEl) shareEl.textContent = url
+      }
+      var shareBtn = document.getElementById('shareBtn')
+      if (shareBtn) {
+        shareBtn.addEventListener('click', function () {
+          if (navigator.share) {
+            navigator.share({ title: 'GarPoz — Punto de venta', text: 'Descarga y usa GarPoz desde tu laptop o teléfono', url: url }).catch(function () {})
+            return
+          }
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(url).then(function () {
+              shareBtn.textContent = '¡Enlace copiado!'
+              setTimeout(function () { shareBtn.textContent = 'Copiar enlace / Compartir' }, 2200)
+            }).catch(function () { window.prompt('Copia este enlace:', url) })
+          } else {
+            window.prompt('Copia este enlace:', url)
+          }
+        })
+      }
+    })()
+  </script>
+</body>
+</html>
