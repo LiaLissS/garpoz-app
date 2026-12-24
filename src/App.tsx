@@ -1,6 +1,13 @@
 ﻿import { useEffect, useMemo, useRef, useState } from 'react'
-import { TODAY, initialActivity, initialAlerts, initialCategories, initialCombos, initialCuts, initialPersons, initialPurchases, initialSales, initialSuppliers, products as initialProducts } from './data/mock'
-import type { ActivityItem, CashCut, Combo, Person, Product, Purchase, Sale, SaleLine, Supplier } from './types'
+import { TODAY, isoDate } from './data/clock'
+import { buildBackup, DB_NAME, loadDatabase, parseBackup, restoreDatabase, saveCollection, saveMetaValue, SCHEMA_VERSION, type DatabaseSnapshot, type GarpozBackup } from './data/db'
+import {
+  buildCloudLink, cloudPull, cloudPush, createCloudPayload, decodeCloudCode, emptyCloudPayload,
+  encodeCloudCode, generateRoomId, generateRoomKey, loadCloudState, mergeCloudPayloads,
+  normalizeCloudConfig, payloadHasUserData, payloadsEqual, saveCloudBase, saveCloudConfig,
+  sameCloudConfig, CLOUD_SQL, type CloudConfig, type CloudPayload, type CloudPullResult,
+} from './data/cloud'
+import type { ActivityItem, CashCut, Combo, Person, PrinterSettings, Product, Purchase, Sale, SaleLine, Supplier, TicketTemplate } from './types'
 
 type NavKey = 'dashboard' | 'pos' | 'ventas' | 'productos' | 'compras' | 'proveedores' | 'combos' | 'por_pagar' | 'reportes' | 'caja' | 'configuracion'
 type FilterKey = 'hoy' | 'ayer' | '7dias' | 'mes' | 'rango'
@@ -8,10 +15,13 @@ type CartLine = { key: string; productId: string; comboId?: string; isCombo?: bo
 type PayMethod = 'efectivo' | 'tarjeta' | 'transferencia' | 'por_pagar' | 'mixto'
 type ToastKind = 'success' | 'error' | 'warning' | 'info'
 type Toast = { id: number; kind: ToastKind; text: string }
+type CloudSyncState = 'local' | 'syncing' | 'synced' | 'error'
+type CloudSyncStatus = { state: CloudSyncState; message: string; lastSyncedAt: string | null }
+type PendingCloudJoin = { config: CloudConfig; pulled: CloudPullResult }
 
 const LOGO_PATH = `${import.meta.env.BASE_URL}garpoz-logo.png`
 const mxn = (n: number) => n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' })
-const iso = (d: Date) => d.toISOString().slice(0, 10)
+const iso = isoDate
 const addDays = (date: string, days: number) => { const d = new Date(date + 'T00:00:00'); d.setDate(d.getDate() + days); return iso(d) }
 const sameMonth = (a: string, b: string) => a.slice(0, 7) === b.slice(0, 7)
 const dayNames = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom']
@@ -49,6 +59,14 @@ const formatDateRange = (start: string, end: string) => {
 const salePaidAmount = (sale: Sale) => sale.paidAmount ?? (sale.paid ? sale.total : 0)
 const salePending = (sale: Sale) => Math.max(0, Math.round((sale.total - salePaidAmount(sale)) * 100) / 100)
 const UNITS = ['pieza', 'kg', 'litro', 'paquete', 'caja']
+const storageErrorMessage = (error: unknown) => {
+  if (error instanceof Error && error.message) return error.message
+  if (error && typeof error === 'object' && 'message' in error) {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string' && message) return message
+  }
+  return 'No se pudieron guardar los datos en la base de producción.'
+}
 const TOAST_STYLES: Record<ToastKind, { icon: string; box: string }> = {
   success: { icon: 'check_circle', box: 'bg-success text-on-success' },
   error: { icon: 'error', box: 'bg-error text-on-error' },
@@ -56,32 +74,11 @@ const TOAST_STYLES: Record<ToastKind, { icon: string; box: string }> = {
   info: { icon: 'info', box: 'bg-info text-white' },
 }
 
-type PrinterSettings = {
-  name: string
-  width: '58' | '80'
-  copies: number
-  autoPrint: boolean
-  template: string
-  logo: string
-  businessName: string
-  slogan: string
-  address: string
-  phone: string
-  ivaRate: number
-  season: string
-}
-type TicketTemplate = { id: string; name: string; html: string }
 type TicketLineData = { name: string; quantity: number; price: number; total: number; discount?: number; isCombo?: boolean; regularPrice?: number; comboPrice?: number; comboItems?: { name: string; quantity: number }[] }
 type TicketData = { folio: string; date: string; time: string; cashier: string; customer: string; method: string; lines: TicketLineData[]; subtotal: number; discount: number; iva: number; total: number; received: number; change: number; articulos: number }
 
-const STORAGE_KEYS = {
-  settings: 'garpoz.printer.v1',
-  categories: 'garpoz.categories.v1',
-  suppliers: 'garpoz.suppliers.v1',
-  products: 'garpoz.products.v1',
-  combos: 'garpoz.combos.v1',
-  ticketTemplates: 'garpoz.ticketTemplates.v1',
-} as const
+// Clave del almacenamiento anterior: solo se usa para migrar la configuración de impresora.
+const LEGACY_PRINTER_KEY = 'garpoz.printer.v1'
 
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
 const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -201,40 +198,50 @@ const DEFAULT_PRINTER: PrinterSettings = {
 }
 const TICKET_VARS = ['{{logo}}', '{{negocio}}', '{{eslogan}}', '{{direccion}}', '{{telefono}}', '{{folio}}', '{{fecha}}', '{{hora}}', '{{cajero}}', '{{cliente}}', '{{metodo}}', '{{items}}', '{{descuentoBloque}}', '{{descuento}}', '{{subtotal}}', '{{ivaPct}}', '{{iva}}', '{{total}}', '{{recibido}}', '{{cambio}}', '{{articulos}}', '{{ancho}}', '{{logoAncho}}']
 
-function loadStored<T>(key: string, fallback: T): T {
+function loadLegacyStored<T>(key: string): T | null {
   try {
     const raw = window.localStorage.getItem(key)
-    if (!raw) return fallback
-    return (JSON.parse(raw) as T) ?? fallback
-  } catch { return fallback }
+    if (!raw) return null
+    return (JSON.parse(raw) as T) ?? null
+  } catch { return null }
 }
-function saveStored(key: string, value: unknown) {
-  try { window.localStorage.setItem(key, JSON.stringify(value)) } catch { /* almacenamiento no disponible */ }
-}
-function loadStoredArray<T>(key: string, fallback: T[]): T[] {
-  const value = loadStored<T[] | null>(key, null)
-  return Array.isArray(value) ? value : fallback
-}
-function loadPrinterSettings(): PrinterSettings {
-  const raw = loadStored<Partial<PrinterSettings>>(STORAGE_KEYS.settings, {})
-  const storedTemplate = typeof raw.template === 'string' && /<[a-z][\s\S]*>/i.test(raw.template) ? raw.template : DEFAULT_TICKET_TEMPLATE
-  const storedRate = Number(raw.ivaRate)
-  const storedLogo = typeof raw.logo === 'string' && raw.logo && raw.logo !== '/garpoz-logo.png' ? raw.logo : DEFAULT_PRINTER.logo
+function normalizePrinterSettings(raw: Partial<PrinterSettings> | null | undefined): PrinterSettings {
+  const data = raw && typeof raw === 'object' ? raw : {}
+  const storedTemplate = typeof data.template === 'string' && /<[a-z][\s\S]*>/i.test(data.template) ? data.template : DEFAULT_TICKET_TEMPLATE
+  const storedRate = Number(data.ivaRate)
+  const storedLogo = typeof data.logo === 'string' && data.logo && data.logo !== '/garpoz-logo.png' ? data.logo : DEFAULT_PRINTER.logo
   return {
-    name: typeof raw.name === 'string' ? raw.name : DEFAULT_PRINTER.name,
-    width: raw.width === '80' ? '80' : '58',
-    copies: Number.isFinite(Number(raw.copies)) ? Math.min(5, Math.max(1, Math.round(Number(raw.copies)))) : DEFAULT_PRINTER.copies,
-    autoPrint: typeof raw.autoPrint === 'boolean' ? raw.autoPrint : DEFAULT_PRINTER.autoPrint,
+    name: typeof data.name === 'string' ? data.name : DEFAULT_PRINTER.name,
+    width: data.width === '80' ? '80' : '58',
+    copies: Number.isFinite(Number(data.copies)) ? Math.min(5, Math.max(1, Math.round(Number(data.copies)))) : DEFAULT_PRINTER.copies,
+    autoPrint: typeof data.autoPrint === 'boolean' ? data.autoPrint : DEFAULT_PRINTER.autoPrint,
     template: storedTemplate,
     logo: storedLogo,
-    businessName: typeof raw.businessName === 'string' ? raw.businessName : DEFAULT_PRINTER.businessName,
-    slogan: typeof raw.slogan === 'string' ? raw.slogan : DEFAULT_PRINTER.slogan,
-    address: typeof raw.address === 'string' ? raw.address : DEFAULT_PRINTER.address,
-    phone: typeof raw.phone === 'string' ? raw.phone : DEFAULT_PRINTER.phone,
+    businessName: typeof data.businessName === 'string' ? data.businessName : DEFAULT_PRINTER.businessName,
+    slogan: typeof data.slogan === 'string' ? data.slogan : DEFAULT_PRINTER.slogan,
+    address: typeof data.address === 'string' ? data.address : DEFAULT_PRINTER.address,
+    phone: typeof data.phone === 'string' ? data.phone : DEFAULT_PRINTER.phone,
     ivaRate: Number.isFinite(storedRate) ? Math.max(0, Math.min(100, storedRate)) : DEFAULT_PRINTER.ivaRate,
-    season: typeof raw.season === 'string' && raw.season ? raw.season : DEFAULT_PRINTER.season,
+    season: typeof data.season === 'string' && data.season ? data.season : DEFAULT_PRINTER.season,
   }
 }
+function loadLegacyPrinterSettings(): PrinterSettings {
+  return normalizePrinterSettings(loadLegacyStored<Partial<PrinterSettings>>(LEGACY_PRINTER_KEY))
+}
+
+function nextFolio(prefix: string, folios: string[]): string {
+  let max = 0
+  const re = new RegExp(`^${prefix}-(\\d+)$`)
+  for (const folio of folios) {
+    const m = re.exec(folio)
+    if (m) max = Math.max(max, Number(m[1]))
+  }
+  return `${prefix}-${String(max + 1).padStart(5, '0')}`
+}
+
+const byIdDesc = (a?: string, b?: string) => (b || '').localeCompare(a || '')
+const byDateTimeDesc = <T extends { id?: string; date: string; time?: string }>(a: T, b: T) =>
+  `${b.date} ${b.time || ''}`.localeCompare(`${a.date} ${a.time || ''}`) || byIdDesc(a.id, b.id)
 
 function paymentMethodLabel(method: string, customerName?: string): string {
   if (method === 'por_pagar') return `Por pagar${customerName ? ` (${customerName})` : ''}`
@@ -299,7 +306,7 @@ function sampleTicketData(ivaRate: number): TicketData {
   ]
   const total = 122
   const { subtotal, iva } = computeIvaBreakdown(total, ivaRate)
-  return { folio: 'V-01055', date: TODAY, time: '16:42', cashier: 'Admin', customer: 'Público general', method: 'Efectivo', lines, subtotal, discount: 4, iva, total, received: 150, change: 28, articulos: 5 }
+  return { folio: 'V-00001', date: TODAY, time: '16:42', cashier: 'Admin', customer: 'Público general', method: 'Efectivo', lines, subtotal, discount: 4, iva, total, received: 150, change: 28, articulos: 5 }
 }
 
 function renderTicketHtml(template: string, data: TicketData, settings: Pick<PrinterSettings, 'width' | 'logo' | 'businessName' | 'slogan' | 'address' | 'phone' | 'ivaRate'>): string {
@@ -473,17 +480,35 @@ const emptyComboForm = { id: null as string | null, name: '', description: '', s
 export default function App() {
   const [active, setActive] = useState<NavKey>('dashboard')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  const [products, setProducts] = useState<Product[]>(() => loadStoredArray(STORAGE_KEYS.products, initialProducts))
-  const [sales, setSales] = useState<Sale[]>(initialSales)
-  const [purchases, setPurchases] = useState<Purchase[]>(initialPurchases)
-  const [cuts, setCuts] = useState<CashCut[]>(initialCuts)
-  const [activity, setActivity] = useState<ActivityItem[]>(initialActivity)
-  const [categories, setCategories] = useState<string[]>(() => loadStoredArray(STORAGE_KEYS.categories, initialCategories))
-  const [suppliers, setSuppliers] = useState<Supplier[]>(() => loadStoredArray<Supplier>(STORAGE_KEYS.suppliers, initialSuppliers).map((s) => ({ id: s.id, name: s.name, visitDays: s.visitDays })))
-  const [persons, setPersons] = useState<Person[]>(initialPersons)
+  const [products, setProducts] = useState<Product[]>([])
+  const [sales, setSales] = useState<Sale[]>([])
+  const [purchases, setPurchases] = useState<Purchase[]>([])
+  const [cuts, setCuts] = useState<CashCut[]>([])
+  const [activity, setActivity] = useState<ActivityItem[]>([])
+  const [categories, setCategories] = useState<string[]>([])
+  const [suppliers, setSuppliers] = useState<Supplier[]>([])
+  const [persons, setPersons] = useState<Person[]>([])
+  const [hydrated, setHydrated] = useState(false)
+  const [hydrateError, setHydrateError] = useState('')
+  const [hydrateAttempt, setHydrateAttempt] = useState(0)
+  const [storageError, setStorageError] = useState('')
+  const [persistRetry, setPersistRetry] = useState(0)
+  const [pendingRestore, setPendingRestore] = useState<{ backup: GarpozBackup; fileName: string } | null>(null)
+  const [backupBusy, setBackupBusy] = useState(false)
+  // Base de datos compartida entre dispositivos (Supabase)
+  const [cloudConfig, setCloudConfig] = useState<CloudConfig | null>(null)
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus>({ state: 'local', message: '', lastSyncedAt: null })
+  const [cloudBusy, setCloudBusy] = useState(false)
+  const [cloudError, setCloudError] = useState('')
+  const [cloudFormUrl, setCloudFormUrl] = useState('')
+  const [cloudFormKey, setCloudFormKey] = useState('')
+  const [cloudCodeInput, setCloudCodeInput] = useState('')
+  const [showCloudHelp, setShowCloudHelp] = useState(true)
+  const [confirmCloudDisconnect, setConfirmCloudDisconnect] = useState(false)
+  const [pendingCloudJoin, setPendingCloudJoin] = useState<PendingCloudJoin | null>(null)
   const [alertsOpen, setAlertsOpen] = useState(false)
   const [filter, setFilter] = useState<FilterKey>('hoy')
-  const [rangeStart, setRangeStart] = useState('2026-12-10')
+  const [rangeStart, setRangeStart] = useState(addDays(TODAY, -9))
   const [rangeEnd, setRangeEnd] = useState(TODAY)
   const [showRange, setShowRange] = useState(false)
   const [newCategory, setNewCategory] = useState('')
@@ -492,13 +517,15 @@ export default function App() {
   const [newSupplier, setNewSupplier] = useState({ name: '', visitDays: '' })
   const [showSupplierForm, setShowSupplierForm] = useState(false)
   const [editingSupplierId, setEditingSupplierId] = useState<string | null>(null)
-  const [printer, setPrinter] = useState<PrinterSettings>(loadPrinterSettings)
-  const [printerDraft, setPrinterDraft] = useState<PrinterSettings>(() => loadPrinterSettings())
+  const [printer, setPrinter] = useState<PrinterSettings>(DEFAULT_PRINTER)
+  const [printerDraft, setPrinterDraft] = useState<PrinterSettings>(DEFAULT_PRINTER)
   const templateRef = useRef<HTMLTextAreaElement>(null)
   const [ticketPreview, setTicketPreview] = useState<Sale | null>(null)
-  const [customTemplates, setCustomTemplates] = useState<TicketTemplate[]>(() => loadStoredArray<TicketTemplate>(STORAGE_KEYS.ticketTemplates, []))
+  const [customTemplates, setCustomTemplates] = useState<TicketTemplate[]>([])
   const [seasonName, setSeasonName] = useState('')
   const [showTicketCode, setShowTicketCode] = useState(false)
+  const [previewMeasured, setPreviewMeasured] = useState<{ width: string; height: number }>({ width: '', height: 0 })
+  const previewIframeRef = useRef<HTMLIFrameElement>(null)
 
   // POS / Registro
   const [cart, setCart] = useState<CartLine[]>([])
@@ -520,7 +547,7 @@ export default function App() {
   const [selectedCartIndex, setSelectedCartIndex] = useState<number | null>(null)
 
   const [productForm, setProductForm] = useState({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', stock: '', minStock: '', unit: 'pieza', purchaseDate: '', expiryDate: '' })
-  const [purchaseForm, setPurchaseForm] = useState({ supplier: '', date: TODAY, status: 'recibida' as 'recibida' | 'borrador', lines: [{ productId: initialProducts[0]?.id || '', lookup: '', quantity: 1, unitCost: initialProducts[0]?.cost || 0 }] as { productId: string; lookup: string; quantity: number; unitCost: number }[] })
+  const [purchaseForm, setPurchaseForm] = useState({ supplier: '', date: TODAY, status: 'recibida' as 'recibida' | 'borrador', lines: [{ productId: '', lookup: '', quantity: 1, unitCost: 0 }] as { productId: string; lookup: string; quantity: number; unitCost: number }[] })
   const [showPurchaseForm, setShowPurchaseForm] = useState(false)
   const [purchaseNewProductOpen, setPurchaseNewProductOpen] = useState(false)
   const [purchaseNewProduct, setPurchaseNewProduct] = useState({ name: '', barcode: '', category: '', supplier: '', salePrice: '', cost: '', minStock: '', unit: 'pieza' })
@@ -549,7 +576,7 @@ export default function App() {
 
   // Compras module
   const [purchaseTab, setPurchaseTab] = useState<'listado' | 'borradores'>('listado')
-  const [combos, setCombos] = useState<Combo[]>(() => loadStoredArray<Combo>(STORAGE_KEYS.combos, initialCombos).map((c) => ({ ...c, products: Array.isArray(c.products) ? c.products : [], status: c.status === 'inactivo' ? 'inactivo' : 'activo' })))
+  const [combos, setCombos] = useState<Combo[]>([])
   const [comboForm, setComboForm] = useState(emptyComboForm)
   const [showComboForm, setShowComboForm] = useState(false)
   const [reportRange, setReportRange] = useState<'semana' | 'rango' | 'todo'>('semana')
@@ -565,6 +592,17 @@ export default function App() {
   const [debtPersonId, setDebtPersonId] = useState<string | null>(null)
   const [abonoSaleId, setAbonoSaleId] = useState<string | null>(null)
   const [abonoAmount, setAbonoAmount] = useState('')
+
+  // Referencias para la sincronización multidispositivo (siempre leen el estado más reciente).
+  const hydratedRef = useRef(false)
+  const stateRef = useRef({ products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates })
+  const cloudRef = useRef<{ config: CloudConfig | null; base: CloudPayload | null; revision: number }>({ config: null, base: null, revision: 0 })
+  const syncRunningRef = useRef(false)
+  const syncAgainRef = useRef(false)
+  const syncWaitersRef = useRef<((ok: boolean) => void)[]>([])
+  const cloudActionLockRef = useRef(false)
+  hydratedRef.current = hydrated
+  stateRef.current = { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates }
 
   const inRange = (date: string) => {
     if (filter === 'hoy') return date === TODAY
@@ -582,6 +620,7 @@ export default function App() {
   const outOfStock = products.filter((p) => p.active && p.stock === 0)
   const grossProfit = activeSales.reduce((sum, sale) => sum + sale.total * 0.25, 0)
   const monthTotal = sales.filter((s) => s.status !== 'cancelada' && sameMonth(s.date, TODAY)).reduce((s, x) => s + x.total, 0)
+  const monthLabel = new Date(`${TODAY}T00:00:00`).toLocaleDateString('es-MX', { month: 'short', year: 'numeric' }).replace('.', '').replace(/^./, (c) => c.toUpperCase())
 
   const paymentTotals = useMemo(() => {
     const totals = { efectivo: 0, tarjeta: 0, transferencia: 0, por_pagar: 0 }
@@ -772,7 +811,7 @@ export default function App() {
       paymentMethod = 'mixto'
     }
 
-    const folio = `V-${String(sales.length + 1035).padStart(5, '0')}`
+    const folio = nextFolio('V', sales.map((s) => s.folio))
     const now = new Date().toTimeString().slice(0, 5)
     const saleLines: SaleLine[] = cart.map((l) => ({
       productId: l.isCombo ? (l.comboId || l.key) : l.productId,
@@ -801,7 +840,7 @@ export default function App() {
     const totals = { efectivo: 0, tarjeta: 0, transferencia: 0, por_pagar: 0 }
     for (const s of todayActive) for (const p of s.payments) totals[p.method] += p.amount
     const total = todayActive.reduce((s, x) => s + x.total, 0)
-    const folio = `CORTE-${String(cuts.length + 120).padStart(5, '0')}`
+    const folio = nextFolio('CORTE', cuts.map((c) => c.folio))
     const now = new Date().toTimeString().slice(0, 5)
     const cut: CashCut = {
       id: `k-${Date.now()}`, folio, date: TODAY, time: now,
@@ -815,14 +854,39 @@ export default function App() {
     setActive('caja')
   }
 
-  function handleCreateProduct(e: React.FormEvent) {
+  function resolveCategory(rawName: string): string | null {
+    const name = rawName.trim()
+    if (!name) { notify('warning', 'Selecciona o escribe una categoría.'); return null }
+    const existing = categories.find((c) => c.toLowerCase() === name.toLowerCase())
+    if (existing) return existing
+    setCategories((prev) => prev.some((c) => c.toLowerCase() === name.toLowerCase()) ? prev : [...prev, name])
+    return name
+  }
+
+  function resolveSupplier(rawName: string): string | null {
+    const name = rawName.trim()
+    if (!name) { notify('warning', 'Selecciona o escribe un proveedor.'); return null }
+    const existing = suppliers.find((s) => s.name.toLowerCase() === name.toLowerCase())
+    if (existing) return existing.name
+    setSuppliers((prev) => prev.some((s) => s.name.toLowerCase() === name.toLowerCase()) ? prev : [...prev, { id: `sup-${Date.now()}`, name }])
+    return name
+  }
+
+  function handleCreateProduct(e: React.FormEvent): boolean {
     e.preventDefault()
+    const name = productForm.name.trim()
+    if (!name) { notify('warning', 'Escribe el nombre del producto.'); return false }
+    const category = resolveCategory(productForm.category)
+    if (!category) return false
+    const supplier = resolveSupplier(productForm.supplier)
+    if (!supplier) return false
     const id = `p-${Date.now()}`
-    const newProduct: Product = { id, name: productForm.name, barcode: productForm.barcode, category: productForm.category, brand: productForm.brand || undefined, supplier: productForm.supplier, salePrice: Number(productForm.salePrice || 0), cost: Number(productForm.cost || 0), stock: Number(productForm.stock || 0), minStock: Number(productForm.minStock || 0), unit: productForm.unit || 'pieza', active: true, purchaseDate: productForm.purchaseDate || undefined, expiryDate: productForm.expiryDate || undefined }
+    const newProduct: Product = { id, name, barcode: productForm.barcode.trim(), category, brand: productForm.brand.trim() || undefined, supplier, salePrice: Number(productForm.salePrice || 0), cost: Number(productForm.cost || 0), stock: Number(productForm.stock || 0), minStock: Number(productForm.minStock || 0), unit: productForm.unit || 'pieza', active: true, purchaseDate: productForm.purchaseDate || undefined, expiryDate: productForm.expiryDate || undefined }
     setProducts((prev) => [newProduct, ...prev])
     pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado: ${newProduct.name}${newProduct.barcode ? ' (' + newProduct.barcode + ')' : ''}` })
     notify('success', `Producto registrado: ${newProduct.name}`)
     setProductForm({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', stock: '', minStock: '', unit: 'pieza', purchaseDate: '', expiryDate: '' })
+    return true
   }
 
   function cancelSale(saleId: string) {
@@ -887,7 +951,7 @@ export default function App() {
     const found = products.find((p) => p.barcode.toLowerCase() === q || p.name.toLowerCase() === q)
       || products.find((p) => p.name.toLowerCase().includes(q) || p.barcode.toLowerCase().includes(q))
     const lines = [...purchaseForm.lines]
-    lines[idx] = found ? { ...lines[idx], lookup, productId: found.id, unitCost: found.cost } : { ...lines[idx], lookup }
+    lines[idx] = found ? { ...lines[idx], lookup, productId: found.id, unitCost: found.cost } : { ...lines[idx], lookup, productId: '' }
     setPurchaseForm({ ...purchaseForm, lines })
   }
 
@@ -906,17 +970,22 @@ export default function App() {
   function addNewProductToPurchase() {
     const name = purchaseNewProduct.name.trim()
     if (!name) { notify('warning', 'Escribe el nombre del nuevo producto.'); return }
-    if (!purchaseNewProduct.category) { notify('warning', 'Selecciona una categoría para el nuevo producto.'); return }
+    const rawCategory = purchaseNewProduct.category.trim()
+    if (!rawCategory) { notify('warning', 'Selecciona o escribe una categoría para el nuevo producto.'); return }
     const salePrice = Number(purchaseNewProduct.salePrice)
     if (!Number.isFinite(salePrice) || salePrice <= 0) { notify('warning', 'Escribe un precio de venta mayor a 0.'); return }
     const cost = Number(purchaseNewProduct.cost || 0)
     if (!Number.isFinite(cost) || cost < 0) { notify('warning', 'El costo no puede ser negativo.'); return }
-    const supplierName = purchaseForm.supplier || purchaseNewProduct.supplier
-    if (!supplierName) { notify('warning', 'Selecciona un proveedor para la compra o para el nuevo producto.'); return }
+    const rawSupplier = (purchaseNewProduct.supplier || purchaseForm.supplier).trim()
+    if (!rawSupplier) { notify('warning', 'Selecciona o escribe un proveedor para la compra o para el nuevo producto.'); return }
     if (products.some((p) => p.name.trim().toLowerCase() === name.toLowerCase())) { notify('warning', `Ya existe un producto llamado "${name}".`); return }
+    const category = resolveCategory(rawCategory)
+    if (!category) return
+    const supplierName = resolveSupplier(rawSupplier)
+    if (!supplierName) return
     const id = `p-${Date.now()}`
     const newProduct: Product = {
-      id, name, barcode: purchaseNewProduct.barcode.trim(), category: purchaseNewProduct.category,
+      id, name, barcode: purchaseNewProduct.barcode.trim(), category,
       supplier: supplierName, salePrice, cost, stock: 0,
       minStock: Math.max(0, Number(purchaseNewProduct.minStock || 0)), unit: purchaseNewProduct.unit || 'pieza', active: true,
     }
@@ -933,16 +1002,18 @@ export default function App() {
   }
 
   function submitPurchase(status: 'recibida' | 'borrador') {
-    if (!purchaseForm.supplier.trim()) { notify('warning', 'Selecciona un proveedor para la compra.'); return }
+    if (!purchaseForm.supplier.trim()) { notify('warning', 'Selecciona o escribe un proveedor para la compra.'); return }
     const lines = purchaseForm.lines.map((l) => {
       const pr = products.find((x) => x.id === l.productId)
       return { productId: l.productId, productName: pr?.name || 'Producto', barcode: pr?.barcode || '', quantity: Number(l.quantity), unitCost: Number(l.unitCost) }
     }).filter((l) => l.productId && l.quantity > 0)
     if (lines.length === 0) { notify('warning', 'Agrega al menos un producto a la compra.'); return }
+    const supplierName = resolveSupplier(purchaseForm.supplier)
+    if (!supplierName) return
     const total = lines.reduce((s2, l) => s2 + l.quantity * l.unitCost, 0)
-    const folio = `COMP-${String(purchases.length + 147).padStart(5, '0')}`
+    const folio = nextFolio('COMP', purchases.map((pu) => pu.folio))
     const now = new Date().toTimeString().slice(0, 5)
-    const purchase = { id: `c-${Date.now()}`, folio, supplier: purchaseForm.supplier, date: `${purchaseForm.date} ${now}`, status, lines, total }
+    const purchase = { id: `c-${Date.now()}`, folio, supplier: supplierName, date: `${purchaseForm.date} ${now}`, status, lines, total }
     setPurchases((prev) => [purchase, ...prev])
     if (status === 'recibida') {
       setProducts((prev) => prev.map((p) => {
@@ -975,13 +1046,465 @@ export default function App() {
     notify('success', `Compra ${pu.folio} recibida — ${mxn(pu.total)}`)
   }
 
-  // Persistencia de configuración y catálogos en el navegador
-  useEffect(() => { saveStored(STORAGE_KEYS.settings, printer) }, [printer])
-  useEffect(() => { saveStored(STORAGE_KEYS.categories, categories) }, [categories])
-  useEffect(() => { saveStored(STORAGE_KEYS.suppliers, suppliers) }, [suppliers])
-  useEffect(() => { saveStored(STORAGE_KEYS.products, products) }, [products])
-  useEffect(() => { saveStored(STORAGE_KEYS.combos, combos) }, [combos])
-  useEffect(() => { saveStored(STORAGE_KEYS.ticketTemplates, customTemplates) }, [customTemplates])
+  function applySnapshot(snapshot: DatabaseSnapshot, legacyPrinterFallback = false) {
+    setProducts([...snapshot.products].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)))
+    setSales([...snapshot.sales].sort(byDateTimeDesc))
+    setPurchases([...snapshot.purchases].sort((a, b) => b.date.localeCompare(a.date) || byIdDesc(a.id, b.id)))
+    setCuts([...snapshot.cuts].sort(byDateTimeDesc))
+    setActivity([...snapshot.activity].sort(byDateTimeDesc))
+    setCategories(snapshot.categories)
+    setSuppliers([...snapshot.suppliers].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)).map((s) => ({ id: s.id, name: s.name, visitDays: s.visitDays })))
+    setPersons([...snapshot.persons].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)))
+    setCombos(snapshot.combos.map((c) => ({ ...c, products: Array.isArray(c.products) ? c.products : [], status: c.status === 'inactivo' ? 'inactivo' : 'activo' })))
+    const storedPrinter = snapshot.meta.printer
+      ? normalizePrinterSettings(snapshot.meta.printer)
+      : legacyPrinterFallback ? loadLegacyPrinterSettings() : DEFAULT_PRINTER
+    setPrinter(storedPrinter)
+    setPrinterDraft(storedPrinter)
+    setCustomTemplates(snapshot.meta.ticketTemplates)
+  }
+
+  // Base de datos de producción (IndexedDB): carga inicial y guardado automático.
+  // Los efectos de guardado solo corren después de hidratar para no sobrescribir datos existentes.
+  useEffect(() => {
+    let cancelled = false
+    setHydrateError('')
+    Promise.all([loadDatabase(), loadCloudState()]).then(([snapshot, cloud]) => {
+      if (cancelled) return
+      applySnapshot(snapshot, true)
+      cloudRef.current = {
+        config: cloud.config,
+        base: cloud.config ? cloud.base : null,
+        revision: cloud.config ? cloud.revision : 0,
+      }
+      setCloudConfig(cloud.config)
+      setCloudStatus(cloud.config ? { state: 'syncing', message: '', lastSyncedAt: null } : { state: 'local', message: '', lastSyncedAt: null })
+      setHydrated(true)
+    }).catch((error) => {
+      if (!cancelled) setHydrateError(storageErrorMessage(error))
+    })
+    return () => { cancelled = true }
+  }, [hydrateAttempt])
+
+  const reportStorageError = (e: unknown) => setStorageError(storageErrorMessage(e))
+
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('products', products).catch(reportStorageError)
+  }, [hydrated, products, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('sales', sales).catch(reportStorageError)
+  }, [hydrated, sales, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('purchases', purchases).catch(reportStorageError)
+  }, [hydrated, purchases, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('cuts', cuts).catch(reportStorageError)
+  }, [hydrated, cuts, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('activity', activity).catch(reportStorageError)
+  }, [hydrated, activity, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('persons', persons).catch(reportStorageError)
+  }, [hydrated, persons, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('combos', combos).catch(reportStorageError)
+  }, [hydrated, combos, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('suppliers', suppliers).catch(reportStorageError)
+  }, [hydrated, suppliers, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveCollection('categories', categories).catch(reportStorageError)
+  }, [hydrated, categories, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveMetaValue('printer', printer).catch(reportStorageError)
+  }, [hydrated, printer, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveMetaValue('ticketTemplates', customTemplates).catch(reportStorageError)
+  }, [hydrated, customTemplates, persistRetry])
+
+  /* ------------------------- Base de datos compartida (multidispositivo) ------------------------- */
+
+  function buildLocalPayload(): CloudPayload {
+    const s = stateRef.current
+    return createCloudPayload(
+      {
+        products: s.products,
+        sales: s.sales,
+        purchases: s.purchases,
+        cuts: s.cuts,
+        activity: s.activity,
+        persons: s.persons,
+        combos: s.combos,
+        suppliers: s.suppliers,
+        categories: s.categories,
+      },
+      { printer: s.printer, ticketTemplates: s.customTemplates },
+    )
+  }
+
+  function applyCloudPayload(payload: CloudPayload) {
+    applySnapshot({
+      ...payload.data,
+      meta: {
+        printer: payload.meta.printer,
+        ticketTemplates: payload.meta.ticketTemplates,
+        initializedAt: null,
+      },
+    })
+  }
+
+  async function persistCloudBase(base: CloudPayload | null, revision: number) {
+    try {
+      await saveCloudBase(base, revision)
+    } catch (error) {
+      setStorageError(storageErrorMessage(error))
+    }
+  }
+
+  async function performCloudSync(): Promise<boolean> {
+    const cfg = cloudRef.current.config
+    if (!cfg) return true
+    const pulled = await cloudPull(cfg)
+    if (cloudRef.current.config !== cfg) return true
+    const storedBase = cloudRef.current.base
+    const storedRevision = cloudRef.current.revision
+
+    const finishSynced = async (base: CloudPayload | null, revision: number, persist = true) => {
+      if (cloudRef.current.config !== cfg) return
+      cloudRef.current = { config: cfg, base, revision }
+      if (base && persist) await persistCloudBase(base, revision)
+      if (cloudRef.current.config !== cfg) return
+      setCloudStatus({ state: 'synced', message: '', lastSyncedAt: new Date().toISOString() })
+    }
+
+    // El espacio desapareció de la nube: se vuelve a crear con los datos locales para no perder nada.
+    if (pulled.roomMissing) {
+      const local = buildLocalPayload()
+      let target = local
+      let revision = pulled.revision
+      let lastRemote = emptyCloudPayload()
+      let pushed = await cloudPush(cfg, target, revision)
+      let attempts = 0
+      while (!pushed.ok && attempts < 4) {
+        attempts += 1
+        target = mergeCloudPayloads(lastRemote, target, pushed.payload)
+        lastRemote = pushed.payload
+        revision = pushed.revision
+        pushed = await cloudPush(cfg, target, revision)
+      }
+      if (!pushed.ok) throw new Error('No se pudo volver a crear el espacio en la nube. Se reintentará automáticamente.')
+      const localNow = buildLocalPayload()
+      const nextLocal = payloadsEqual(local, localNow) ? target : mergeCloudPayloads(local, localNow, target)
+      await finishSynced(target, pushed.revision)
+      if (cloudRef.current.config !== cfg) return true
+      if (!payloadsEqual(localNow, nextLocal)) applyCloudPayload(nextLocal)
+      return true
+    }
+
+    const remote = pulled.payload
+    const revision = pulled.revision
+    const local = buildLocalPayload()
+
+    // Sin base local (conexión recuperada o base incompleta): la nube manda si ya tiene datos.
+    if (!storedBase) {
+      if (payloadHasUserData(remote) || !payloadHasUserData(local)) {
+        if (!payloadsEqual(local, remote)) applyCloudPayload(remote)
+        await finishSynced(remote, revision)
+        return true
+      }
+      const pushed = await cloudPush(cfg, local, revision)
+      if (!pushed.ok) throw new Error('La nube cambió mientras se conectaba. Se reintentará automáticamente.')
+      await finishSynced(local, pushed.revision)
+      return true
+    }
+
+    const localChanged = !payloadsEqual(storedBase, local)
+    const remoteChanged = revision !== storedRevision
+
+    if (!localChanged && !remoteChanged) {
+      await finishSynced(storedBase, storedRevision, false)
+      return true
+    }
+
+    if (!localChanged && remoteChanged) {
+      if (!payloadsEqual(local, remote)) {
+        applyCloudPayload(remote)
+        notify('info', 'Se recibieron cambios de otro dispositivo.')
+      }
+      await finishSynced(remote, revision)
+      return true
+    }
+
+    // Hay cambios locales: se combinan con la nube si también cambió y se suben con bloqueo optimista.
+    let target = remoteChanged ? mergeCloudPayloads(storedBase, local, remote) : local
+    let baseRemote = remote
+    let baseRevision = revision
+    let pushed = await cloudPush(cfg, target, baseRevision)
+    let attempts = 0
+    while (!pushed.ok && attempts < 5) {
+      attempts += 1
+      target = mergeCloudPayloads(baseRemote, target, pushed.payload)
+      baseRemote = pushed.payload
+      baseRevision = pushed.revision
+      pushed = await cloudPush(cfg, target, baseRevision)
+    }
+    if (!pushed.ok) throw new Error('Otro dispositivo está guardando al mismo tiempo. Se reintentará automáticamente.')
+
+    // Si el usuario siguió capturando mientras se subía, se conservan esos cambios adicionales.
+    const latestLocal = buildLocalPayload()
+    const nextLocal = payloadsEqual(local, latestLocal) ? target : mergeCloudPayloads(local, latestLocal, target)
+    await finishSynced(target, pushed.revision)
+    if (cloudRef.current.config !== cfg) return true
+    if (!payloadsEqual(latestLocal, nextLocal)) applyCloudPayload(nextLocal)
+    return true
+  }
+
+  async function runCloudSync(manual = false): Promise<boolean> {
+    if (!hydratedRef.current || !cloudRef.current.config) return true
+    if (syncRunningRef.current) {
+      syncAgainRef.current = true
+      if (manual) setCloudStatus((s) => ({ ...s, state: 'syncing', message: '' }))
+      return new Promise<boolean>((resolve) => { syncWaitersRef.current.push(resolve) })
+    }
+    syncRunningRef.current = true
+    if (manual) setCloudStatus((s) => ({ ...s, state: 'syncing', message: '' }))
+    let ok = true
+    try {
+      let rounds = 0
+      do {
+        syncAgainRef.current = false
+        ok = await performCloudSync()
+        rounds += 1
+      } while (syncAgainRef.current && rounds < 3 && cloudRef.current.config)
+    } catch (error) {
+      ok = false
+      if (cloudRef.current.config) {
+        const message = error instanceof Error && error.message ? error.message : 'No se pudo sincronizar con la base compartida.'
+        setCloudStatus((s) => ({ ...s, state: 'error', message, lastSyncedAt: s.lastSyncedAt }))
+        if (manual) notify('error', message)
+      }
+    } finally {
+      syncRunningRef.current = false
+      const waiters = syncWaitersRef.current.splice(0)
+      for (const resolve of waiters) resolve(ok)
+    }
+    return ok
+  }
+
+  async function withCloudAction(action: () => Promise<void>) {
+    if (cloudActionLockRef.current) return
+    cloudActionLockRef.current = true
+    setCloudBusy(true)
+    setCloudError('')
+    try {
+      await action()
+    } catch (error) {
+      const message = error instanceof Error && error.message ? error.message : 'No se pudo completar la conexión con la nube.'
+      setCloudError(message)
+      notify('error', message)
+    } finally {
+      cloudActionLockRef.current = false
+      setCloudBusy(false)
+    }
+  }
+
+  function createSharedSpace() {
+    void withCloudAction(async () => {
+      const config = normalizeCloudConfig({ url: cloudFormUrl, anonKey: cloudFormKey, roomId: generateRoomId(), roomKey: generateRoomKey() })
+      if (!config) throw new Error('Escribe la URL del proyecto y la clave anon public de Supabase.')
+      const local = buildLocalPayload()
+      const pushed = await cloudPush(config, local, 0)
+      if (!pushed.ok) throw new Error('Ese espacio ya existe en la nube. Intenta crear uno nuevo.')
+      await Promise.all([saveCloudConfig(config), saveCloudBase(local, pushed.revision)])
+      cloudRef.current = { config, base: local, revision: pushed.revision }
+      setCloudConfig(config)
+      setCloudStatus({ state: 'synced', message: '', lastSyncedAt: new Date().toISOString() })
+      setShowCloudHelp(false)
+      setCloudFormKey('')
+      setCloudError('')
+      notify('success', 'Base compartida creada. Este dispositivo ya está sincronizado; comparte el enlace con los demás.')
+    })
+  }
+
+  async function adoptSharedSpace(config: CloudConfig, pulled: CloudPullResult) {
+    await Promise.all([saveCloudConfig(config), saveCloudBase(pulled.payload, pulled.revision)])
+    cloudRef.current = { config, base: pulled.payload, revision: pulled.revision }
+    setCloudConfig(config)
+    if (!payloadsEqual(buildLocalPayload(), pulled.payload)) applyCloudPayload(pulled.payload)
+    setCloudStatus({ state: 'synced', message: '', lastSyncedAt: new Date().toISOString() })
+    setShowCloudHelp(false)
+    setCloudError('')
+    setCloudCodeInput('')
+    notify('success', 'Este dispositivo quedó conectado a la base compartida.')
+  }
+
+  async function prepareJoin(config: CloudConfig) {
+    const pulled = await cloudPull(config)
+    if (pulled.roomMissing) throw new Error('Ese espacio todavía no existe en la nube. Crea primero el espacio en el dispositivo principal.')
+    const local = buildLocalPayload()
+    if (!payloadHasUserData(local) || payloadsEqual(local, pulled.payload)) {
+      await adoptSharedSpace(config, pulled)
+      return
+    }
+    setPendingCloudJoin({ config, pulled })
+  }
+
+  function connectWithCode(raw: string) {
+    void withCloudAction(async () => {
+      const config = decodeCloudCode(raw)
+      if (!config) throw new Error('El código o enlace de conexión no es válido o está incompleto.')
+      await prepareJoin(config)
+    })
+  }
+
+  function confirmJoinUseCloud() {
+    if (!pendingCloudJoin) return
+    const { config, pulled } = pendingCloudJoin
+    setPendingCloudJoin(null)
+    void withCloudAction(async () => {
+      await adoptSharedSpace(config, pulled)
+    })
+  }
+
+  function confirmJoinMerge() {
+    if (!pendingCloudJoin) return
+    const { config, pulled } = pendingCloudJoin
+    setPendingCloudJoin(null)
+    void withCloudAction(async () => {
+      const local = buildLocalPayload()
+      let target = mergeCloudPayloads(emptyCloudPayload(), local, pulled.payload)
+      let baseRemote = pulled.payload
+      let revision = pulled.revision
+      let pushed = await cloudPush(config, target, revision)
+      let attempts = 0
+      while (!pushed.ok && attempts < 5) {
+        attempts += 1
+        target = mergeCloudPayloads(baseRemote, target, pushed.payload)
+        baseRemote = pushed.payload
+        revision = pushed.revision
+        pushed = await cloudPush(config, target, revision)
+      }
+      if (!pushed.ok) throw new Error('No se pudo combinar con la nube en este momento. Intenta de nuevo.')
+      const latestLocal = buildLocalPayload()
+      const nextLocal = payloadsEqual(local, latestLocal) ? target : mergeCloudPayloads(local, latestLocal, target)
+      await Promise.all([saveCloudConfig(config), saveCloudBase(target, pushed.revision)])
+      cloudRef.current = { config, base: target, revision: pushed.revision }
+      setCloudConfig(config)
+      if (!payloadsEqual(latestLocal, nextLocal)) applyCloudPayload(nextLocal)
+      setCloudStatus({ state: 'synced', message: '', lastSyncedAt: new Date().toISOString() })
+      setShowCloudHelp(false)
+      setCloudError('')
+      notify('success', 'Datos combinados y sincronizados con la base compartida.')
+    })
+  }
+
+  function disconnectCloud() {
+    void withCloudAction(async () => {
+      await Promise.all([saveCloudConfig(null), saveCloudBase(null, 0)])
+      cloudRef.current = { config: null, base: null, revision: 0 }
+      setCloudConfig(null)
+      setCloudStatus({ state: 'local', message: '', lastSyncedAt: null })
+      setConfirmCloudDisconnect(false)
+      setCloudError('')
+      notify('info', 'Este dispositivo quedó solo con su copia local. La copia en la nube no se borró.')
+    })
+  }
+
+  async function syncNowManual() {
+    if (!cloudRef.current.config) return
+    const ok = await runCloudSync(true)
+    if (ok) notify('success', 'Datos sincronizados con la base compartida.')
+  }
+
+  async function copyToClipboard(text: string, successMessage: string) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text)
+        notify('success', successMessage)
+        return
+      }
+    } catch { /* intentar método alternativo */ }
+    try {
+      const area = document.createElement('textarea')
+      area.value = text
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.left = '-9999px'
+      document.body.appendChild(area)
+      area.select()
+      const ok = document.execCommand('copy')
+      area.remove()
+      if (ok) notify('success', successMessage)
+      else notify('error', 'No se pudo copiar automáticamente. Selecciona el texto y cópialo manualmente.')
+    } catch {
+      notify('error', 'No se pudo copiar automáticamente. Selecciona el texto y cópialo manualmente.')
+    }
+  }
+
+  // Sincronización automática: al abrir, cada 8 segundos, al volver a la pestaña o al recuperar internet.
+  useEffect(() => {
+    if (!hydrated || !cloudConfig) return
+    void runCloudSync(false)
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void runCloudSync(false)
+    }, 8000)
+    const wake = () => { if (document.visibilityState === 'visible') void runCloudSync(false) }
+    const onOnline = () => { void runCloudSync(false) }
+    window.addEventListener('online', onOnline)
+    window.addEventListener('focus', wake)
+    document.addEventListener('visibilitychange', wake)
+    return () => {
+      window.clearInterval(poll)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('focus', wake)
+      document.removeEventListener('visibilitychange', wake)
+    }
+  }, [hydrated, cloudConfig])
+
+  // Sube los cambios locales poco después de cada registro (ventas, compras, productos, etc.).
+  useEffect(() => {
+    if (!hydrated || !cloudConfig) return
+    const timer = window.setTimeout(() => {
+      if (!cloudRef.current.config) return
+      const base = cloudRef.current.base
+      const local = buildLocalPayload()
+      if (!base || !payloadsEqual(base, local)) void runCloudSync(false)
+    }, 900)
+    return () => window.clearTimeout(timer)
+  }, [hydrated, cloudConfig, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates])
+
+  // Enlace para otro dispositivo: https://.../#nube=<código> (al abrir o al pegar el enlace en la misma pestaña)
+  useEffect(() => {
+    if (!hydrated) return
+    const handleHash = () => {
+      if (!window.location.hash.includes('#nube=')) return
+      const rawHash = window.location.hash
+      const config = decodeCloudCode(rawHash)
+      try { window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`) } catch { /* sin historial */ }
+      if (!config) { notify('warning', 'El enlace de conexión no es válido.'); return }
+      if (cloudRef.current.config) {
+        if (!sameCloudConfig(cloudRef.current.config, config)) {
+          notify('info', 'Este dispositivo ya está conectado a otra base compartida. Desconéctalo primero si quieres usar este enlace.')
+        }
+        return
+      }
+      connectWithCode(rawHash)
+    }
+    handleHash()
+    window.addEventListener('hashchange', handleHash)
+    return () => window.removeEventListener('hashchange', handleHash)
+  }, [hydrated])
 
   function addCategory() {
     const name = newCategory.trim()
@@ -1210,6 +1733,63 @@ export default function App() {
     reader.readAsDataURL(file)
   }
 
+  function exportBackup() {
+    try {
+      const backup = buildBackup(
+        { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories },
+        { printer, ticketTemplates: customTemplates },
+      )
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      const stamp = `${TODAY}_${new Date().toTimeString().slice(0, 5).replace(':', '')}`
+      link.href = url
+      link.download = `garpoz-respaldo-${stamp}.json`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      notify('success', 'Respaldo descargado. Guárdalo en un lugar seguro.')
+    } catch (error) {
+      notify('error', `No se pudo generar el respaldo: ${storageErrorMessage(error)}`)
+    }
+  }
+
+  function handleRestoreFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (file.size > 25 * 1024 * 1024) { notify('warning', 'El archivo de respaldo es demasiado grande (máx. 25 MB).'); return }
+    const reader = new FileReader()
+    reader.onload = () => {
+      try {
+        const parsed = parseBackup(JSON.parse(String(reader.result || '')))
+        setPendingRestore({ backup: parsed, fileName: file.name })
+      } catch (error) {
+        notify('error', error instanceof Error ? error.message : 'No se pudo leer el archivo de respaldo.')
+      }
+    }
+    reader.onerror = () => notify('error', 'No se pudo leer el archivo de respaldo.')
+    reader.readAsText(file)
+  }
+
+  async function confirmRestore() {
+    if (!pendingRestore) return
+    setBackupBusy(true)
+    try {
+      await restoreDatabase(pendingRestore.backup)
+      const snapshot = await loadDatabase()
+      applySnapshot(snapshot)
+      setPendingRestore(null)
+      setStorageError('')
+      notify('success', `Respaldo restaurado: ${snapshot.products.length} producto(s), ${snapshot.sales.length} venta(s), ${snapshot.purchases.length} compra(s).`)
+    } catch (error) {
+      notify('error', `No se pudo restaurar el respaldo: ${storageErrorMessage(error)}`)
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
   function insertTicketVar(token: string) {
     const el = templateRef.current
     const current = printerDraft.template
@@ -1335,12 +1915,40 @@ export default function App() {
   const alerts = useMemo(() => {
     const list = [] as { id: string; level: string; text: string }[]
     for (const p of products) {
+      if (!p.active) continue
       if (p.stock === 0) list.push({ id: `ag-${p.id}`, level: 'Agotado', text: `${p.name} — stock 0 (mín. ${p.minStock})` })
       else if (p.stock <= p.minStock) list.push({ id: `bk-${p.id}`, level: 'Bajo stock', text: `${p.name} — stock ${p.stock} / mín. ${p.minStock}` })
+      else if (p.stock > Math.max(p.minStock * 3, 20)) list.push({ id: `sb-${p.id}`, level: 'Sobrante', text: `${p.name} — stock alto (${p.stock}), mínimo ${p.minStock}` })
     }
-    for (const a of initialAlerts.filter((a) => a.level === 'Sobrante')) list.push({ id: a.id, level: a.level, text: a.text })
     return list
   }, [products])
+
+  if (!hydrated) {
+    return (
+      <div className="min-h-screen bg-surface text-on-surface font-body flex items-center justify-center p-gutter-lg">
+        <div className="w-full max-w-md rounded-md border border-outline-variant bg-surface-container-lowest p-gutter-lg flex flex-col items-center gap-gutter-md text-center">
+          <img src={LOGO_PATH} alt="GarPoz" className="w-16 h-16 rounded object-cover" />
+          {hydrateError ? (
+            <>
+              <div>
+                <h1 className="font-headline text-headline-md text-error">No se pudo abrir la base de datos</h1>
+                <p className="font-body text-body-md text-on-surface-variant mt-gutter-xs">{hydrateError}</p>
+              </div>
+              <button type="button" onClick={() => setHydrateAttempt((n) => n + 1)} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg">Reintentar</button>
+            </>
+          ) : (
+            <>
+              <div>
+                <h1 className="font-headline text-headline-md text-primary">GarPoz</h1>
+                <p className="font-body text-body-md text-on-surface-variant mt-gutter-xs">Cargando base de datos de producción…</p>
+              </div>
+              <span className="font-label text-label-sm text-on-surface-variant">IndexedDB · esquema v{SCHEMA_VERSION}</span>
+            </>
+          )}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="min-h-screen bg-surface text-on-surface font-body antialiased">
@@ -1392,6 +2000,22 @@ export default function App() {
             <h1 className="font-headline text-headline-md text-on-surface truncate">{navItemsLabel(active)}</h1>
           </div>
           <div className="flex items-center gap-gutter-sm relative">
+            {cloudConfig && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActive('configuracion')
+                  setAlertsOpen(false)
+                  setMobileNavOpen(false)
+                  window.setTimeout(() => document.getElementById('base-compartida')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80)
+                }}
+                title={cloudStatus.state === 'error' ? `Base compartida sin conexión: ${cloudStatus.message}` : cloudStatus.state === 'syncing' ? 'Sincronizando con la base compartida' : 'Base compartida sincronizada'}
+                aria-label={cloudStatus.state === 'error' ? 'Base compartida sin conexión' : cloudStatus.state === 'syncing' ? 'Sincronizando con la base compartida' : 'Base compartida sincronizada'}
+                className="inline-flex items-center justify-center w-9 h-9 rounded border border-outline-variant bg-surface-container-low hover:bg-surface-container transition-colors"
+              >
+                <span className={`material-symbols-outlined text-title-md ${cloudStatus.state === 'error' ? 'text-error' : cloudStatus.state === 'syncing' ? 'text-info' : 'text-success'}`} aria-hidden="true">{cloudStatus.state === 'error' ? 'cloud_off' : cloudStatus.state === 'syncing' ? 'cloud_sync' : 'cloud_done'}</span>
+              </button>
+            )}
             <div className="relative">
               <button onClick={() => setAlertsOpen((v) => !v)} aria-label={`Alertas activas: ${alerts.length}`} className="inline-flex items-center gap-gutter-sm px-gutter-sm py-gutter-xs rounded border border-outline-variant bg-surface-container-low hover:bg-surface-container transition-colors">
                 <span className="material-symbols-outlined text-title-md text-warning" aria-hidden="true">notifications_active</span>
@@ -1408,6 +2032,7 @@ export default function App() {
                         <p className="mt-gutter-xs font-body text-body-md text-on-surface">{a.text}</p>
                       </div>
                     ))}
+                    {alerts.length === 0 && <p className="font-body text-body-sm text-on-surface-variant">Sin alertas por ahora.</p>}
                   </div>
                 </div>
               )}
@@ -1420,6 +2045,15 @@ export default function App() {
         </header>
 
         <main className="flex-1 min-w-0 p-gutter-md lg:p-gutter-lg flex flex-col gap-gutter-lg">
+          {storageError && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-gutter-sm p-gutter-sm rounded-md border border-error bg-error-container text-on-error-container font-body text-body-md">
+              <span>No se pudieron guardar los últimos cambios: {storageError}</span>
+              <div className="flex items-center gap-gutter-xs">
+                <button type="button" onClick={() => { setStorageError(''); setPersistRetry((n) => n + 1) }} className="px-gutter-sm py-gutter-xs rounded bg-error text-on-error font-label text-label-sm">Reintentar guardado</button>
+                <button type="button" onClick={() => setStorageError('')} className="px-gutter-sm py-gutter-xs rounded border border-error font-label text-label-sm">Cerrar</button>
+              </div>
+            </div>
+          )}
           {active === 'dashboard' && (
             <>
               <section aria-label="Filtros y accesos rápidos" className="flex flex-col gap-gutter-md">
@@ -1462,7 +2096,7 @@ export default function App() {
                 <Kpi label="Ganancia bruta est." value={mxn(grossProfit)} note="Margen estimado 25%" valueClass="text-success" />
                 <Kpi label="Bajo stock" value={String(lowStock.length)} note="Requieren resurtido" valueClass="text-warning" noteClass="text-warning" />
                 <Kpi label="Agotados" value={String(outOfStock.length)} note="Sin existencias" valueClass="text-error" noteClass="text-error" />
-                <Kpi label="Ventas del mes" value={mxn(monthTotal)} note="Dic 2026" valueClass="text-on-surface" />
+                <Kpi label="Ventas del mes" value={mxn(monthTotal)} note={monthLabel} valueClass="text-on-surface" />
               </section>
 
               <section aria-label="Gráficas de operación" className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-stretch">
@@ -1538,6 +2172,9 @@ export default function App() {
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-md text-on-surface text-right tabular-nums">{a.amount ? mxn(a.amount) : '—'}</td>
                           </tr>
                         ))}
+                        {filteredActivity.length === 0 && (
+                          <tr><td colSpan={5} className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-on-surface-variant">Sin actividad registrada en este periodo.</td></tr>
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -2176,12 +2813,12 @@ export default function App() {
                         <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
                       </button>
                     </div>
-                    <form onSubmit={(e)=>{ handleCreateProduct(e); setShowProductForm(false); setInvTab('productos') }} className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
+                    <form onSubmit={(e)=>{ if (handleCreateProduct(e)) { setShowProductForm(false); setInvTab('productos') } }} className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
                       <Input label="Nombre*" value={productForm.name} onChange={(v) => setProductForm({ ...productForm, name: v })} required />
                       <Input label="Código de barras" value={productForm.barcode} onChange={(v) => setProductForm({ ...productForm, barcode: v })} />
-                      <Select label="Categoría*" value={productForm.category} onChange={(v) => setProductForm({ ...productForm, category: v })} options={categories} placeholder="Selecciona categoría" required />
+                      <SuggestInput label="Categoría*" value={productForm.category} onChange={(v) => setProductForm({ ...productForm, category: v })} options={categories} listId="product-category-options" placeholder="Escribe o elige una categoría" required />
                       <Input label="Marca" value={productForm.brand} onChange={(v) => setProductForm({ ...productForm, brand: v })} />
-                      <Select label="Proveedor*" value={productForm.supplier} onChange={(v) => setProductForm({ ...productForm, supplier: v })} options={suppliers.map((s) => s.name)} placeholder="Selecciona proveedor" required />
+                      <SuggestInput label="Proveedor*" value={productForm.supplier} onChange={(v) => setProductForm({ ...productForm, supplier: v })} options={suppliers.map((s) => s.name)} listId="product-supplier-options" placeholder="Escribe o elige un proveedor" required />
                       <Select label="Unidad*" value={productForm.unit} onChange={(v) => setProductForm({ ...productForm, unit: v })} options={UNITS} required />
                       <Input label="Precio venta*" type="number" value={productForm.salePrice} onChange={(v) => setProductForm({ ...productForm, salePrice: v })} required />
                       <Input label="Costo" type="number" value={productForm.cost} onChange={(v) => setProductForm({ ...productForm, cost: v })} />
@@ -2189,6 +2826,7 @@ export default function App() {
                       <Input label="Stock mínimo*" type="number" value={productForm.minStock} onChange={(v) => setProductForm({ ...productForm, minStock: v })} required />
                       <Input label="Fecha de compra" type="date" value={productForm.purchaseDate} onChange={(v) => setProductForm({ ...productForm, purchaseDate: v })} />
                       <Input label="Caducidad" type="date" value={productForm.expiryDate} onChange={(v) => setProductForm({ ...productForm, expiryDate: v })} />
+                      <p className="md:col-span-3 font-body text-body-sm text-on-surface-variant">Si escribes una categoría o un proveedor que aún no existe, se registra automáticamente.</p>
                       <div className="md:col-span-3 flex justify-end gap-gutter-sm">
                         <button type="button" onClick={()=>setShowProductForm(false)} className="px-gutter-lg py-gutter-sm rounded border border-outline-variant font-label text-label-lg">Cancelar</button>
                         <button type="submit" className="px-gutter-lg py-gutter-sm rounded bg-success text-on-success font-label text-label-lg">Guardar producto</button>
@@ -2237,7 +2875,7 @@ export default function App() {
                   </button>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
-                  <Select label="Proveedor*" value={purchaseForm.supplier} onChange={(v) => setPurchaseForm({ ...purchaseForm, supplier: v })} options={suppliers.map((s) => s.name)} placeholder="Selecciona proveedor" required />
+                  <SuggestInput label="Proveedor*" value={purchaseForm.supplier} onChange={(v) => setPurchaseForm({ ...purchaseForm, supplier: v })} options={suppliers.map((s) => s.name)} listId="purchase-supplier-options" placeholder="Escribe o elige un proveedor" required />
                   <Input label="Fecha de recepción*" type="date" value={purchaseForm.date} onChange={(v) => setPurchaseForm({ ...purchaseForm, date: v })} required />
                   <label className="flex flex-col gap-gutter-xs"><span className="font-label text-label-sm text-on-surface-variant">Estado*</span>
                     <select value={purchaseForm.status} onChange={(e) => setPurchaseForm({ ...purchaseForm, status: e.target.value as 'recibida' | 'borrador' })} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md">
@@ -2277,8 +2915,8 @@ export default function App() {
                       <div className="grid grid-cols-1 md:grid-cols-4 gap-gutter-sm">
                         <Input label="Nombre*" value={purchaseNewProduct.name} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, name: v })} required />
                         <Input label="Código de barras" value={purchaseNewProduct.barcode} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, barcode: v })} />
-                        <Select label="Categoría*" value={purchaseNewProduct.category} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, category: v })} options={categories} placeholder="Selecciona categoría" required />
-                        <Select label="Proveedor*" value={purchaseNewProduct.supplier || purchaseForm.supplier} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, supplier: v })} options={suppliers.map((s) => s.name)} placeholder="Selecciona proveedor" required />
+                        <SuggestInput label="Categoría*" value={purchaseNewProduct.category} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, category: v })} options={categories} listId="purchase-new-category-options" placeholder="Escribe o elige una categoría" required />
+                        <SuggestInput label="Proveedor*" value={purchaseNewProduct.supplier || purchaseForm.supplier} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, supplier: v })} options={suppliers.map((s) => s.name)} listId="purchase-new-supplier-options" placeholder="Escribe o elige un proveedor" required />
                         <Input label="Precio venta*" type="number" value={purchaseNewProduct.salePrice} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, salePrice: v })} required />
                         <Input label="Costo unitario*" type="number" value={purchaseNewProduct.cost} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, cost: v })} required />
                         <Input label="Stock mínimo" type="number" value={purchaseNewProduct.minStock} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, minStock: v })} />
@@ -2373,7 +3011,7 @@ export default function App() {
                     </button>
                   </div>
                   <div className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-sm flex justify-center overflow-auto">
-                    <iframe title={`Vista previa ticket ${ticketPreview.folio}`} srcDoc={html} className="bg-white border border-dashed border-outline-variant rounded" style={{ width: printer.width === '80' ? 360 : 280, height: 620, maxWidth: '100%' }} />
+                    <iframe title={`Vista previa ticket ${ticketPreview.folio}`} srcDoc={html} className="bg-white border border-dashed border-outline-variant rounded" style={{ width: printer.width === '80' ? 320 : 240, height: printer.width === '80' ? 700 : 760, maxWidth: '100%' }} />
                   </div>
                   <div className="flex justify-end">
                     <button type="button" onClick={()=>setTicketPreview(null)} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md">Cerrar</button>
@@ -2430,7 +3068,10 @@ export default function App() {
                 <div className="overflow-x-auto rounded-md border border-outline-variant bg-surface-container-lowest">
                   <table className="w-full text-left border-collapse min-w-[900px]">
                     <thead className="bg-surface-container-low border-b border-outline-variant"><tr>{['Folio', 'Fecha', 'Tickets', 'Efectivo', 'Tarjeta', 'Transferencia', 'Por pagar', 'Total'].map((h) => <th key={h} className="px-gutter-md py-gutter-sm font-label text-label-md text-on-surface-variant">{h}</th>)}</tr></thead>
-                    <tbody className="divide-y divide-outline-variant">{cuts.map((c) => (<tr key={c.id} className="hover:bg-surface-container-low"><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-primary">{c.folio}</td><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface-variant">{c.date} {c.time}</td><td className="px-gutter-md py-gutter-sm font-mono">{c.tickets}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.cash)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.card)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.transfer)}</td><td className="px-gutter-md py-gutter-sm font-mono text-warning">{mxn(c.pending || 0)}</td><td className="px-gutter-md py-gutter-sm font-mono font-medium">{mxn(c.totalSales)}</td></tr>))}</tbody>
+                    <tbody className="divide-y divide-outline-variant">
+                      {cuts.map((c) => (<tr key={c.id} className="hover:bg-surface-container-low"><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-primary">{c.folio}</td><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface-variant">{c.date} {c.time}</td><td className="px-gutter-md py-gutter-sm font-mono">{c.tickets}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.cash)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.card)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.transfer)}</td><td className="px-gutter-md py-gutter-sm font-mono text-warning">{mxn(c.pending || 0)}</td><td className="px-gutter-md py-gutter-sm font-mono font-medium">{mxn(c.totalSales)}</td></tr>))}
+                      {cuts.length === 0 && <tr><td colSpan={8} className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-on-surface-variant">Aún no hay cortes registrados.</td></tr>}
+                    </tbody>
                   </table>
                 </div>
               </section>
@@ -2553,14 +3194,20 @@ export default function App() {
             const previewCopies = Math.min(5, Math.max(1, Math.round(Number(printerDraft.copies) || 1)))
             const previewData = sampleTicketData(printerDraft.ivaRate)
             const previewHtml = renderTicketHtml(printerDraft.template, previewData, printerDraft)
-            const previewFrameW = printerDraft.width === '80' ? 360 : 280
-            const previewFrameH = 720
-            const previewScale = 0.7
+            // El iframe usa el ancho real del papel (58 mm ≈ 219 px, 80 mm ≈ 302 px) y se escala
+            // para mostrar el ticket completo en un espacio compacto.
+            const previewNaturalH = previewMeasured.width === printerDraft.width ? previewMeasured.height : 0
+            const previewFrameW = printerDraft.width === '80' ? 303 : 220
+            const previewBaseFrameH = printerDraft.width === '80' ? 690 : 730
+            const previewFrameH = Math.max(previewBaseFrameH, Math.ceil(previewNaturalH)) + 1
+            const previewScale = 0.55
             const previewBoxW = Math.round(previewFrameW * previewScale)
             const previewBoxH = Math.round(previewFrameH * previewScale)
             const selectedSeason = TICKET_PRESETS.find((p) => p.id === printerDraft.season) || customTemplates.find((t) => t.id === printerDraft.season)
             const seasonLabel = selectedSeason?.name || (printerDraft.season === 'archivo' ? 'Archivo importado' : printerDraft.season === 'personalizado' ? 'Personalizado' : 'Formato actual')
             const isCustomSeason = customTemplates.some((t) => t.id === printerDraft.season)
+            const cloudCode = cloudConfig ? encodeCloudCode(cloudConfig) : ''
+            const cloudLink = cloudConfig ? buildCloudLink(cloudConfig) : ''
             return (
             <section className="flex flex-col gap-gutter-md">
               <article className="rounded-md border border-outline-variant bg-surface-container-lowest p-gutter-md flex flex-col gap-gutter-md">
@@ -2640,7 +3287,7 @@ export default function App() {
                             <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" className="hidden" onChange={handleLogoFile} />
                           </label>
                           <button type="button" onClick={()=>{ setPrinterDraft((d)=>({ ...d, logo: LOGO_PATH })); notify('info', 'Logo restablecido al de GarPoz. Guarda los cambios para aplicarlo.') }} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md hover:bg-surface-container w-fit">Usar logo GarPoz</button>
-                          <p className="font-body text-body-sm text-on-surface-variant">PNG/JPG/SVG. Se guarda dentro de la configuración del navegador.</p>
+                          <p className="font-body text-body-sm text-on-surface-variant">PNG/JPG/SVG. Se guarda en la base de datos de producción del navegador.</p>
                         </div>
                       </div>
                     </div>
@@ -2705,17 +3352,39 @@ export default function App() {
                     </div>
                   </div>
 
-                  <aside className="flex flex-col gap-gutter-sm">
-                    <div className="flex items-center justify-between gap-gutter-sm">
-                      <span className="font-label text-label-md text-on-surface">Vista previa del ticket</span>
+                  <aside className="flex flex-col gap-gutter-sm self-center justify-self-center xl:justify-self-start xl:self-start xl:sticky xl:top-24 w-full max-w-[232px]">
+                    <div className="flex flex-wrap items-center justify-between gap-gutter-xs">
+                      <span className="font-label text-label-md text-on-surface">Vista previa</span>
                       <span className="font-label text-label-sm text-on-surface-variant">{printerDraft.width} mm · IVA {Number(printerDraft.ivaRate || 0)}%</span>
                     </div>
-                    <div className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-sm flex justify-center overflow-hidden">
+                    <div className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-sm flex justify-center overflow-hidden w-fit max-w-full self-center">
                       <div className="rounded border border-dashed border-outline-variant bg-white overflow-hidden shrink-0" style={{ width: previewBoxW, height: previewBoxH }}>
-                        <iframe title="Vista previa del ticket" srcDoc={previewHtml} className="block border-0 bg-white" style={{ width: previewFrameW, height: previewFrameH, transform: `scale(${previewScale})`, transformOrigin: 'top left' }} />
+                        <iframe
+                          key={printerDraft.width}
+                          ref={previewIframeRef}
+                          title="Vista previa del ticket"
+                          srcDoc={previewHtml}
+                          scrolling="no"
+                          onLoad={(e) => {
+                            const iframe = e.currentTarget
+                            const widthKey = printerDraft.width
+                            const measure = () => {
+                              const doc = iframe.contentDocument
+                              if (!doc?.body) return
+                              const previous = iframe.style.height
+                              iframe.style.height = '0px'
+                              const natural = Math.ceil(Math.max(doc.body.scrollHeight, doc.documentElement.scrollHeight))
+                              iframe.style.height = previous
+                              if (natural > 0) setPreviewMeasured((prev) => (prev.width === widthKey && prev.height === natural ? prev : { width: widthKey, height: natural }))
+                            }
+                            measure()
+                            requestAnimationFrame(measure)
+                          }}
+                          className="block border-0 bg-white" style={{ width: previewFrameW, height: previewFrameH, transform: `scale(${previewScale})`, transformOrigin: 'top left' }}
+                        />
                       </div>
                     </div>
-                    <p className="font-body text-body-sm text-on-surface-variant">Ejemplo con datos de muestra (incluye un combo con descuento). Impresora: <span className="font-medium text-on-surface">{printerDraft.name.trim() || '—'}</span> · <span className="font-medium text-on-surface">{previewCopies}</span> copia(s).</p>
+                    <p className="font-body text-body-sm text-on-surface-variant">Ticket completo a escala (ejemplo con combo). Impresora: <span className="font-medium text-on-surface">{printerDraft.name.trim() || '—'}</span> · <span className="font-medium text-on-surface">{previewCopies}</span> copia(s).</p>
                   </aside>
                 </div>
               </article>
@@ -2804,6 +3473,181 @@ export default function App() {
                   </ul>
                 </article>
               </div>
+
+              <article id="base-compartida" className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col gap-gutter-md">
+                <div className="flex flex-wrap items-start justify-between gap-gutter-sm">
+                  <div className="min-w-0">
+                    <h3 className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
+                      <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">cloud_sync</span>
+                      <span>Base de datos compartida entre dispositivos</span>
+                    </h3>
+                    <p className="font-body text-body-sm text-on-surface-variant mt-gutter-xs">Conecta un proyecto gratuito de Supabase para que la PC, tablet o celular usen <span className="font-medium text-on-surface">la misma base de datos</span>. Cada dispositivo guarda una copia local y sincroniza automáticamente: si se corta internet, puede seguir vendiendo y luego sube los cambios. No hace falta registrar los productos dos veces.</p>
+                  </div>
+                  <span className={`shrink-0 px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${!cloudConfig ? 'bg-surface-container text-on-surface-variant' : cloudStatus.state === 'error' ? 'bg-error-container text-on-error-container' : cloudStatus.state === 'syncing' ? 'bg-info-container text-on-info-container' : 'bg-success-container text-on-success-container'}`}>
+                    {!cloudConfig ? 'Solo este dispositivo' : cloudStatus.state === 'error' ? 'Sin conexión' : cloudStatus.state === 'syncing' ? 'Sincronizando…' : 'Sincronizado'}
+                  </span>
+                </div>
+
+                {!cloudConfig ? (
+                  <>
+                    <div className="rounded border border-outline-variant bg-surface-container-lowest p-gutter-sm flex flex-col gap-gutter-sm">
+                      <button type="button" onClick={() => setShowCloudHelp((v) => !v)} className="flex items-center justify-between gap-gutter-sm text-left" aria-expanded={showCloudHelp}>
+                        <span className="font-label text-label-md text-on-surface flex items-center gap-gutter-xs">
+                          <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">help</span>
+                          <span>Preparar Supabase gratis (solo una vez)</span>
+                        </span>
+                        <span className="material-symbols-outlined text-title-md text-on-surface-variant" aria-hidden="true">{showCloudHelp ? 'expand_less' : 'expand_more'}</span>
+                      </button>
+                      {showCloudHelp && (
+                        <div className="flex flex-col gap-gutter-sm border-t border-outline-variant pt-gutter-sm">
+                          <ol className="list-decimal pl-5 font-body text-body-sm text-on-surface-variant flex flex-col gap-gutter-xs">
+                            <li>Crea una cuenta gratis en <a href="https://supabase.com" target="_blank" rel="noreferrer" className="text-primary underline underline-offset-2">supabase.com</a> y un proyecto nuevo (elige la región más cercana).</li>
+                            <li>En el proyecto entra a <span className="font-medium text-on-surface">SQL Editor → New query</span>, pega el SQL con el botón de abajo y presiona <span className="font-medium text-on-surface">Run</span>.</li>
+                            <li>En <span className="font-medium text-on-surface">Project Settings → API</span> copia la <span className="font-medium text-on-surface">Project URL</span> y la clave <span className="font-medium text-on-surface">anon public</span> (o <span className="font-medium text-on-surface">publishable</span>) y pégalas abajo.</li>
+                          </ol>
+                          <div className="flex flex-wrap gap-gutter-sm">
+                            <button type="button" onClick={() => { void copyToClipboard(CLOUD_SQL, 'SQL copiado. Pégalo en Supabase → SQL Editor y presiona Run.') }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container">
+                              <span className="material-symbols-outlined text-title-md" aria-hidden="true">content_copy</span>
+                              <span>Copiar SQL de instalación</span>
+                            </button>
+                            <a href="https://supabase.com/dashboard" target="_blank" rel="noreferrer" className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md hover:bg-surface-container">
+                              <span className="material-symbols-outlined text-title-md" aria-hidden="true">open_in_new</span>
+                              <span>Abrir Supabase</span>
+                            </a>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-sm">
+                      <label className="flex flex-col gap-gutter-xs">
+                        <span className="font-label text-label-sm text-on-surface-variant">URL del proyecto (Project URL)</span>
+                        <input value={cloudFormUrl} onChange={(e) => setCloudFormUrl(e.target.value)} placeholder="https://tuproyecto.supabase.co" autoComplete="off" spellCheck={false} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+                      </label>
+                      <label className="flex flex-col gap-gutter-xs">
+                        <span className="font-label text-label-sm text-on-surface-variant">Clave anon public / publishable</span>
+                        <input value={cloudFormKey} onChange={(e) => setCloudFormKey(e.target.value)} placeholder="eyJ... o sb_publishable_..." autoComplete="off" spellCheck={false} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-mono text-mono-sm text-on-surface" />
+                      </label>
+                    </div>
+                    {cloudError && <p role="alert" className="font-body text-body-sm text-error">{cloudError}</p>}
+                    <div className="flex flex-wrap items-center gap-gutter-sm">
+                      <button type="button" onClick={createSharedSpace} disabled={cloudBusy} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container disabled:opacity-60">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">cloud_add</span>
+                        <span>{cloudBusy ? 'Conectando…' : 'Crear espacio y conectar este dispositivo'}</span>
+                      </button>
+                      <span className="font-body text-body-sm text-on-surface-variant">Se subirán los datos que ya tienes en este dispositivo.</span>
+                    </div>
+
+                    <div className="border-t border-outline-variant pt-gutter-sm flex flex-col gap-gutter-xs">
+                      <p className="font-label text-label-md text-on-surface">¿Ya creaste el espacio en otro dispositivo?</p>
+                      <p className="font-body text-body-sm text-on-surface-variant">Abre el enlace de conexión en este dispositivo o pega aquí el código que copiaste del dispositivo principal.</p>
+                      <div className="flex flex-wrap gap-gutter-sm">
+                        <input value={cloudCodeInput} onChange={(e) => setCloudCodeInput(e.target.value)} placeholder="Pega el enlace o código de conexión" autoComplete="off" spellCheck={false} className="flex-1 min-w-56 py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-mono text-mono-sm text-on-surface" />
+                        <button type="button" onClick={() => connectWithCode(cloudCodeInput)} disabled={cloudBusy || !cloudCodeInput.trim()} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95 disabled:opacity-50">
+                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">link</span>
+                          <span>Conectar con código</span>
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className={`rounded border p-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm ${cloudStatus.state === 'error' ? 'border-error bg-error-container' : 'border-outline-variant bg-surface-container-lowest'}`}>
+                      <div className="flex items-start gap-gutter-sm min-w-0">
+                        <span className={`material-symbols-outlined text-title-lg ${cloudStatus.state === 'error' ? 'text-error' : cloudStatus.state === 'syncing' ? 'text-info' : 'text-success'}`} aria-hidden="true">{cloudStatus.state === 'error' ? 'cloud_off' : cloudStatus.state === 'syncing' ? 'cloud_sync' : 'cloud_done'}</span>
+                        <div className="min-w-0">
+                          <p className="font-label text-label-md text-on-surface">{cloudStatus.state === 'error' ? 'No se pudo sincronizar' : cloudStatus.state === 'syncing' ? 'Sincronizando con la nube…' : 'Todo sincronizado con la nube'}</p>
+                          <p className="font-body text-body-sm text-on-surface-variant break-words">
+                            {cloudStatus.state === 'error'
+                              ? `${cloudStatus.message} Se reintentará automáticamente; tus datos locales están seguros.`
+                              : cloudStatus.lastSyncedAt
+                                ? `Última sincronización: ${new Date(cloudStatus.lastSyncedAt).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+                                : 'Revisando cambios con la base compartida.'}
+                          </p>
+                        </div>
+                      </div>
+                      <button type="button" onClick={() => { void syncNowManual() }} disabled={cloudStatus.state === 'syncing'} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md hover:bg-surface-container disabled:opacity-60">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">sync</span>
+                        <span>{cloudStatus.state === 'syncing' ? 'Sincronizando…' : 'Sincronizar ahora'}</span>
+                      </button>
+                    </div>
+                    <p className="font-body text-body-sm text-on-surface-variant">Los cambios hechos en un dispositivo conectado llegan solos a los demás en pocos segundos. Para conectar otro dispositivo, ábrele el enlace o pégale el código; no necesitas volver a crear productos ni ventas.</p>
+                    <div className="flex flex-wrap gap-gutter-sm">
+                      <button type="button" onClick={() => { void copyToClipboard(cloudLink, 'Enlace de conexión copiado.') }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">link</span>
+                        <span>Copiar enlace para otro dispositivo</span>
+                      </button>
+                      <button type="button" onClick={() => { void copyToClipboard(cloudCode, 'Código de conexión copiado.') }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md hover:bg-surface-container">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">content_copy</span>
+                        <span>Copiar código de conexión</span>
+                      </button>
+                    </div>
+                    <details className="rounded border border-outline-variant bg-surface-container-lowest">
+                      <summary className="cursor-pointer px-gutter-sm py-gutter-sm font-label text-label-md text-on-surface">Ver enlace y código de conexión</summary>
+                      <div className="px-gutter-sm pb-gutter-sm border-t border-outline-variant pt-gutter-sm flex flex-col gap-gutter-sm">
+                        <label className="flex flex-col gap-gutter-xs">
+                          <span className="font-label text-label-sm text-on-surface-variant">Enlace (abre GarPoz y conecta este dispositivo automáticamente)</span>
+                          <textarea readOnly value={cloudLink} rows={3} onFocus={(e) => e.currentTarget.select()} className="w-full py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-low font-mono text-mono-sm text-on-surface" />
+                        </label>
+                        <label className="flex flex-col gap-gutter-xs">
+                          <span className="font-label text-label-sm text-on-surface-variant">Código de conexión</span>
+                          <textarea readOnly value={cloudCode} rows={3} onFocus={(e) => e.currentTarget.select()} className="w-full py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-low font-mono text-mono-sm text-on-surface" />
+                        </label>
+                        <p className="font-body text-body-sm text-on-surface-variant">Comparte estos datos solo con personas de confianza: permiten acceder a la base de tu negocio. El enlace se abre en cualquier navegador y la conexión queda guardada en ese dispositivo.</p>
+                      </div>
+                    </details>
+                    {confirmCloudDisconnect ? (
+                      <div className="rounded border border-error bg-error-container p-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm">
+                        <p className="font-body text-body-sm text-on-error-container">¿Desconectar este dispositivo? Tus datos locales se conservan y la copia en la nube no se borra.</p>
+                        <div className="flex gap-gutter-xs">
+                          <button type="button" onClick={disconnectCloud} disabled={cloudBusy} className="px-gutter-md py-gutter-sm rounded bg-error text-on-error font-label text-label-md disabled:opacity-60">Sí, desconectar</button>
+                          <button type="button" onClick={() => setConfirmCloudDisconnect(false)} disabled={cloudBusy} className="px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md">Cancelar</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex justify-end">
+                        <button type="button" onClick={() => setConfirmCloudDisconnect(true)} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-error text-error font-label text-label-md hover:bg-error-container">
+                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">cloud_off</span>
+                          <span>Desconectar este dispositivo</span>
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </article>
+
+              <article className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col gap-gutter-md">
+                <div className="flex flex-wrap items-start justify-between gap-gutter-sm">
+                  <div>
+                    <h3 className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
+                      <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">database</span>
+                      <span>Base de datos de producción y respaldo</span>
+                    </h3>
+                    <p className="font-body text-body-sm text-on-surface-variant">Tus registros se guardan automáticamente en este navegador (IndexedDB: <span className="font-mono">{DB_NAME}</span>, esquema v{SCHEMA_VERSION}). Las actualizaciones de la app no borran lo registrado. Descarga un respaldo para transferir tus datos a otro equipo o navegador.</p>
+                  </div>
+                  <span className="shrink-0 px-gutter-sm py-gutter-xs rounded-full bg-success-container text-on-success-container font-label text-label-sm">Guardado automático activo</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-gutter-sm">
+                  {([['Productos', products.length], ['Ventas', sales.length], ['Compras', purchases.length], ['Cortes', cuts.length]] as const).map(([label, count]) => (
+                    <div key={label} className="p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">
+                      <p className="font-label text-label-sm text-on-surface-variant">{label}</p>
+                      <p className="font-mono text-title-md text-on-surface tabular-nums">{count}</p>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-gutter-sm">
+                  <button type="button" onClick={exportBackup} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container">
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">download</span>
+                    <span>Descargar respaldo (.json)</span>
+                  </button>
+                  <label className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md cursor-pointer hover:bg-surface-container">
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">upload</span>
+                    <span>Restaurar respaldo</span>
+                    <input type="file" accept=".json,application/json" className="hidden" onChange={handleRestoreFile} />
+                  </label>
+                </div>
+                <p className="font-body text-body-sm text-on-surface-variant">El respaldo incluye productos, ventas, compras, cortes, movimientos, personas, combos, proveedores, categorías, impresora y formatos de ticket. Restaurar un respaldo reemplaza los datos actuales, así que descarga uno antes de hacerlo.</p>
+              </article>
             </section>
             )
           })()}
@@ -3112,8 +3956,8 @@ export default function App() {
                   <Kpi label="Artículos vendidos" value={String(repItems)} note="Piezas" />
                   <Kpi label="Por pagar pendiente" value={mxn(repPay.por_pagar)} note="Incluido en ventas" valueClass="text-warning" />
                 </div>
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md">
-                  <article className="p-gutter-md rounded-md bg-surface-container-lowest border border-outline-variant flex flex-col gap-gutter-sm">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-md items-start">
+                  <article className="lg:col-span-7 p-gutter-md rounded-md bg-surface-container-lowest border border-outline-variant flex flex-col gap-gutter-sm">
                     <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
                       <h3 className="font-title text-title-md text-on-surface">{isHistory ? 'Ventas por año' : 'Ventas por día'}</h3>
                       {isHistory ? (
@@ -3130,20 +3974,22 @@ export default function App() {
                         <span className="font-label text-label-sm text-on-surface-variant">{periodLabel}</span>
                       )}
                     </div>
-                    {isHistory ? (
-                      <>
-                        <YearBarChart years={reportYearData} selectedYear={reportYearSelected} onSelect={(year) => setReportYear(year)} />
-                        <p className="font-body text-body-sm text-on-surface-variant">Total de <span className="font-medium text-on-surface">{reportYearSelected}</span>: <span className="font-mono text-on-surface tabular-nums">{mxn(selectedYearData.amount)}</span> · {selectedYearData.tickets} ticket(s). Usa las flechas o haz clic en una barra para cambiar de año.</p>
-                      </>
-                    ) : (
-                      <>
-                        {reportChartDays.length === 0 ? <p className="font-body text-body-md text-on-surface-variant">Sin ventas en el periodo.</p> : (
-                          <SalesBarChart days={reportChartDays} onSelect={(date) => setDaySalesDate(date)} selectedDate={daySalesDate || undefined} />
-                        )}
-                      </>
-                    )}
+                    <div className="w-full max-w-xl">
+                      {isHistory ? (
+                        <>
+                          <YearBarChart years={reportYearData} selectedYear={reportYearSelected} onSelect={(year) => setReportYear(year)} />
+                          <p className="font-body text-body-sm text-on-surface-variant mt-gutter-sm">Total de <span className="font-medium text-on-surface">{reportYearSelected}</span>: <span className="font-mono text-on-surface tabular-nums">{mxn(selectedYearData.amount)}</span> · {selectedYearData.tickets} ticket(s). Usa las flechas o haz clic en una barra para cambiar de año.</p>
+                        </>
+                      ) : (
+                        <>
+                          {reportChartDays.length === 0 ? <p className="font-body text-body-md text-on-surface-variant">Sin ventas en el periodo.</p> : (
+                            <SalesBarChart days={reportChartDays} onSelect={(date) => setDaySalesDate(date)} selectedDate={daySalesDate || undefined} />
+                          )}
+                        </>
+                      )}
+                    </div>
                   </article>
-                  <article className="p-gutter-md rounded-md bg-surface-container-lowest border border-outline-variant flex flex-col gap-gutter-sm">
+                  <article className="lg:col-span-5 p-gutter-md rounded-md bg-surface-container-lowest border border-outline-variant flex flex-col gap-gutter-sm">
                     <h3 className="font-title text-title-md text-on-surface">Métodos de pago</h3>
                     <div className="flex flex-col gap-gutter-sm">
                       {payRows.map(([label, amount, color]) => (
@@ -3192,6 +4038,60 @@ export default function App() {
 
         </main>
       </div>
+
+      {pendingRestore && (
+        <div className="fixed inset-0 z-[80] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Confirmar restauración de respaldo" onClick={(e) => { if (e.target === e.currentTarget && !backupBusy) setPendingRestore(null) }}>
+          <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+            <div>
+              <h3 className="font-title text-title-lg text-on-surface">Restaurar respaldo</h3>
+              <p className="font-body text-body-sm text-on-surface-variant">Archivo: <span className="font-mono text-on-surface">{pendingRestore.fileName}</span></p>
+            </div>
+            <p className="font-body text-body-md text-on-surface">Se reemplazarán los datos actuales por los del respaldo:</p>
+            <ul className="font-body text-body-sm text-on-surface-variant list-disc pl-5">
+              <li>{pendingRestore.backup.data.products.length} producto(s)</li>
+              <li>{pendingRestore.backup.data.sales.length} venta(s)</li>
+              <li>{pendingRestore.backup.data.purchases.length} compra(s)</li>
+              <li>{pendingRestore.backup.data.cuts.length} corte(s)</li>
+              <li>{pendingRestore.backup.data.persons.length} persona(s) y {pendingRestore.backup.data.combos.length} combo(s)</li>
+            </ul>
+            {cloudConfig && (
+              <p className="rounded border border-error bg-error-container p-gutter-sm font-body text-body-sm text-on-error-container">
+                Este dispositivo está conectado a la base compartida. Al restaurar, el respaldo también reemplazará los datos de la nube y de los demás dispositivos conectados.
+              </p>
+            )}
+            <p className="font-body text-body-sm text-warning">Esta acción no se puede deshacer. Si tienes datos actuales que quieres conservar, cancela y descarga primero un respaldo.</p>
+            <div className="flex justify-end gap-gutter-sm">
+              <button type="button" onClick={() => setPendingRestore(null)} disabled={backupBusy} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md disabled:opacity-50">Cancelar</button>
+              <button type="button" onClick={confirmRestore} disabled={backupBusy} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md disabled:opacity-50">{backupBusy ? 'Restaurando…' : 'Restaurar respaldo'}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingCloudJoin && (
+        <div className="fixed inset-0 z-[80] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Conectar con la base compartida" onClick={(e) => { if (e.target === e.currentTarget && !cloudBusy) setPendingCloudJoin(null) }}>
+          <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+            <div>
+              <h3 className="font-title text-title-lg text-on-surface">Conectar con la base compartida</h3>
+              <p className="font-body text-body-sm text-on-surface-variant">Este dispositivo ya tiene datos propios y la base compartida también. Elige cómo quieres continuar:</p>
+            </div>
+            <ul className="font-body text-body-sm text-on-surface-variant list-disc pl-5">
+              <li>En este dispositivo: {products.length} producto(s), {sales.length} venta(s), {purchases.length} compra(s).</li>
+              <li>En la nube: {pendingCloudJoin.pulled.payload.data.products.length} producto(s), {pendingCloudJoin.pulled.payload.data.sales.length} venta(s), {pendingCloudJoin.pulled.payload.data.purchases.length} compra(s).</li>
+            </ul>
+            <div className="rounded border border-outline-variant bg-surface-container-low p-gutter-sm flex flex-col gap-gutter-xs font-body text-body-sm text-on-surface-variant">
+              <p><span className="font-label text-label-md text-on-surface">Combinar ambos:</span> conserva lo registrado en este dispositivo y lo de la nube; los registros con el mismo identificador se unifican.</p>
+              <p><span className="font-label text-label-md text-on-surface">Usar solo la nube:</span> reemplaza los datos de este dispositivo por los de la base compartida.</p>
+            </div>
+            <p className="font-body text-body-sm text-warning">Si tienes dudas, descarga primero un respaldo de este dispositivo en “Base de datos de producción y respaldo”.</p>
+            <div className="flex flex-wrap justify-end gap-gutter-sm">
+              <button type="button" onClick={() => setPendingCloudJoin(null)} disabled={cloudBusy} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md disabled:opacity-50">Cancelar</button>
+              <button type="button" onClick={confirmJoinUseCloud} disabled={cloudBusy} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md disabled:opacity-50">Usar solo la nube</button>
+              <button type="button" onClick={confirmJoinMerge} disabled={cloudBusy} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md disabled:opacity-50">Combinar ambos</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal: ventas de un día */}
       {daySalesDate && (() => {
@@ -3408,6 +4308,18 @@ function Input({ label, value, onChange, type = 'text', required = false }: { la
   )
 }
 
+function SuggestInput({ label, value, onChange, options, listId, placeholder, required = false }: { label: string; value: string; onChange: (v: string) => void; options: string[]; listId: string; placeholder?: string; required?: boolean }) {
+  return (
+    <label className="flex flex-col gap-gutter-xs">
+      <span className="font-label text-label-sm text-on-surface-variant">{label}</span>
+      <input list={listId} value={value} required={required} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+      <datalist id={listId}>
+        {options.map((o) => <option key={o} value={o} />)}
+      </datalist>
+    </label>
+  )
+}
+
 function Select({ label, value, onChange, options, placeholder, required = false }: { label: string; value: string; onChange: (v: string) => void; options: string[]; placeholder?: string; required?: boolean }) {
   return (
     <label className="flex flex-col gap-gutter-xs">
@@ -3430,21 +4342,21 @@ function YearBarChart({ years, selectedYear, onSelect }: { years: { year: number
     return step * pow
   })()
   const currentYear = Number(TODAY.slice(0, 4))
-  const BAR_MAX = 118
+  const BAR_MAX = 88
   return (
     <div className="w-full" role="group" aria-label="Gráfica de ventas por año">
-      <div className="flex gap-gutter-sm">
-        <div className="relative w-12 h-[180px] shrink-0" aria-hidden="true">
+      <div className="flex gap-gutter-xs">
+        <div className="relative w-12 h-[136px] shrink-0" aria-hidden="true">
           <span className="absolute right-1 top-0 -translate-y-1/2 font-mono text-mono-xs text-on-surface-variant tabular-nums">{mxnShort(niceMax)}</span>
           <span className="absolute right-1 top-1/2 -translate-y-1/2 font-mono text-mono-xs text-on-surface-variant tabular-nums">{mxnShort(niceMax / 2)}</span>
           <span className="absolute right-1 bottom-0 translate-y-1/2 font-mono text-mono-xs text-on-surface-variant tabular-nums">$0</span>
         </div>
-        <div className="relative flex-1 min-w-0 h-[180px] overflow-x-auto overflow-y-hidden">
-          <div className="relative h-full min-w-full" style={{ width: years.length > 4 ? `${years.length * 108}px` : undefined }}>
+        <div className="relative flex-1 min-w-0 h-[136px] overflow-x-auto overflow-y-hidden">
+          <div className="relative h-full min-w-full" style={{ width: years.length > 4 ? `${years.length * 84}px` : undefined }}>
             {[0, 50, 100].map((p) => (
               <div key={p} className="absolute left-0 right-0 border-t border-dashed border-outline-variant" style={{ top: `${p}%` }} aria-hidden="true" />
             ))}
-            <div className="relative z-10 h-full flex items-end gap-gutter-sm">
+            <div className="relative z-10 h-full flex items-end gap-gutter-xs">
               {years.map((d) => {
                 const isSelected = d.year === selectedYear
                 const isCurrent = d.year === currentYear
@@ -3458,11 +4370,11 @@ function YearBarChart({ years, selectedYear, onSelect }: { years: { year: number
                     title={`${d.year} · ${mxn(d.amount)} · ${d.tickets} ticket(s)`}
                     aria-label={`Seleccionar año ${d.year}: ${mxn(d.amount)}, ${d.tickets} ticket(s)`}
                     aria-pressed={isSelected}
-                    className={`group flex-1 min-w-[100px] h-full flex flex-col items-center justify-end gap-1 rounded px-1 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${isSelected ? 'bg-primary-95 ring-1 ring-primary' : 'hover:bg-surface-container-low'}`}
+                    className={`group flex-1 min-w-[76px] h-full flex flex-col items-center justify-end gap-0.5 rounded px-1 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${isSelected ? 'bg-primary-95 ring-1 ring-primary' : 'hover:bg-surface-container-low'}`}
                   >
                     <span className={`font-mono text-mono-xs tabular-nums whitespace-nowrap text-center ${isSelected ? 'text-primary font-semibold' : isCurrent ? 'text-success' : 'text-on-surface-variant'}`}>{mxn(d.amount)}</span>
-                    <span className={`w-full max-w-16 rounded-t ${barColor}`} style={{ height: `${height}px` }} />
-                    <span className={`font-label text-label-md w-full text-center tabular-nums ${isSelected ? 'text-primary font-semibold' : isCurrent ? 'text-on-surface font-medium' : 'text-on-surface-variant'}`}>{d.year}</span>
+                    <span className={`w-full max-w-12 rounded-t ${barColor}`} style={{ height: `${height}px` }} />
+                    <span className={`font-label text-label-sm w-full text-center tabular-nums ${isSelected ? 'text-primary font-semibold' : isCurrent ? 'text-on-surface font-medium' : 'text-on-surface-variant'}`}>{d.year}</span>
                   </button>
                 )
               })}
@@ -3484,16 +4396,16 @@ function SalesBarChart({ days, onSelect, selectedDate }: { days: { date: string;
     return step * pow
   })()
   const compact = days.length > 10
-  const BAR_MAX = 140
+  const BAR_MAX = 96
   return (
     <div className="w-full" role="group" aria-label="Gráfica de ventas por día">
       <div className="flex gap-gutter-xs">
-        <div className="relative w-12 h-[180px] shrink-0" aria-hidden="true">
+        <div className="relative w-12 h-[136px] shrink-0" aria-hidden="true">
           <span className="absolute right-1 top-0 -translate-y-1/2 font-mono text-mono-xs text-on-surface-variant tabular-nums">{mxnShort(niceMax)}</span>
           <span className="absolute right-1 top-1/2 -translate-y-1/2 font-mono text-mono-xs text-on-surface-variant tabular-nums">{mxnShort(niceMax / 2)}</span>
           <span className="absolute right-1 bottom-0 translate-y-1/2 font-mono text-mono-xs text-on-surface-variant tabular-nums">$0</span>
         </div>
-        <div className="relative flex-1 h-[180px] min-w-0">
+        <div className="relative flex-1 h-[136px] min-w-0">
           {[0, 50, 100].map((p) => (
             <div key={p} className="absolute left-0 right-0 border-t border-dashed border-outline-variant" style={{ top: `${p}%` }} aria-hidden="true" />
           ))}
@@ -3513,7 +4425,7 @@ function SalesBarChart({ days, onSelect, selectedDate }: { days: { date: string;
                   className={`group flex-1 min-w-0 h-full flex flex-col items-center justify-end gap-0.5 rounded px-0.5 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${isSelected ? 'bg-primary-95 ring-1 ring-primary' : 'hover:bg-surface-container-low'}`}
                 >
                   <span className={`font-mono text-mono-xs tabular-nums truncate w-full text-center ${isSelected ? 'text-primary font-medium' : isToday ? 'text-success' : 'text-on-surface-variant'}`}>{mxnShort(d.amount)}</span>
-                  <span className={`w-full max-w-12 rounded-t ${barColor}`} style={{ height: `${height}px` }} />
+                  <span className={`w-full max-w-10 rounded-t ${barColor}`} style={{ height: `${height}px` }} />
                   <span className={`font-label text-label-sm w-full text-center truncate ${isSelected ? 'text-primary font-medium' : isToday ? 'text-on-surface font-medium' : 'text-on-surface-variant'}`}>{compact ? d.date.slice(8) : dayShort(d.date)}</span>
                 </button>
               )

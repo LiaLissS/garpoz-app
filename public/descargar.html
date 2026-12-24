@@ -186,14 +186,14 @@
         <div>
           <span class="eyebrow">Punto de venta e inventario</span>
           <h1>Lleva <span>GarPoz</span> a tu laptop y a tu teléfono</h1>
-          <p class="lead">Usa la aplicación directamente en línea desde cualquier dispositivo o descarga el proyecto completo para instalarlo en tu computadora. En el teléfono puedes agregarla a tu pantalla de inicio como una app.</p>
+          <p class="lead">Usa GarPoz desde cualquier dispositivo con una <strong>sola base de datos compartida</strong>: lo que vendes o registras en la caja aparece en la tablet, el celular u otra PC sin capturar nada dos veces. Instálala como app o descarga <strong>GarPoz.exe</strong> para la PC definitiva; siempre se actualiza solo.</p>
           <div class="device-pill" id="devicePill">Detectando dispositivo…</div>
           <div class="hero-cta">
             <a class="btn primary lg" href="./">Abrir GarPoz ahora</a>
             <button class="btn success lg" id="installBtn" type="button" hidden>Instalar en este dispositivo</button>
-            <a class="btn lg" href="https://github.com/LiaLissS/garpoz-app/archive/refs/heads/main.zip" target="_blank" rel="noreferrer">Descargar proyecto (ZIP)</a>
+            <a class="btn lg" href="./GarPoz.exe" download>Descargar GarPoz.exe</a>
           </div>
-          <p class="hero-note">El botón de instalación aparece cuando el navegador lo permite (Chrome, Edge o Android). En iPhone/iPad usa “Agregar a pantalla de inicio” desde Safari.</p>
+          <p class="hero-note">El botón de instalación aparece cuando el navegador lo permite (Edge, Chrome o Android). En iPhone/iPad usa “Agregar a pantalla de inicio” desde Safari. GarPoz.exe es un acceso directo actualizable para Windows.</p>
         </div>
 
         <div class="phone-preview" aria-hidden="true">
@@ -236,86 +236,89 @@
     <section class="options">
       <div class="wrap">
         <h2 class="section-title">Elige cómo usarlo</h2>
-        <p class="section-sub">La misma aplicación funciona en computadora, tablet y teléfono. Tus datos se guardan en el navegador de cada dispositivo.</p>
+        <p class="section-sub">La misma aplicación funciona en computadora, tablet y teléfono. Conecta la base de datos compartida una vez y todos los dispositivos usan los mismos productos, ventas y existencias. Cada dispositivo conserva además una copia local: si se corta internet puedes seguir vendiendo y los cambios se sincronizan al volver.</p>
 
         <div class="cards">
           <article class="card featured">
             <div class="card-icon">💻</div>
-            <span class="tag blue">Recomendado en laptop / PC</span>
-            <h3>Usar en línea</h3>
-            <p>Abre GarPoz en el navegador sin instalar nada. Ideal para la caja o mostrador; puedes crear un acceso directo en el escritorio.</p>
+            <span class="tag blue">Recomendado en la PC definitiva</span>
+            <h3>Instalar en Windows</h3>
+            <p>Usa GarPoz como una app independiente en la PC de la tienda, con acceso directo en el escritorio.</p>
             <ul>
-              <li>Sin descargas ni configuración</li>
-              <li>Funciona en Windows, Mac y Linux</li>
-              <li>Se actualiza automáticamente</li>
+              <li><strong>Como app (PWA):</strong> en Microsoft Edge o Chrome abre GarPoz y elige <em>Instalar aplicación</em> (icono de instalar en la barra de direcciones o menú ⋮ → Aplicaciones → Instalar este sitio como aplicación).</li>
+              <li><strong>Con GarPoz.exe:</strong> descarga el ejecutable y ábrelo con doble clic; abre GarPoz en una ventana propia usando Edge o Chrome.</li>
+              <li><strong>Se actualiza solo:</strong> tanto la app instalada como GarPoz.exe cargan siempre la última versión publicada; no hay que reinstalar en cada actualización.</li>
             </ul>
+            <p style="font-size:12px;">Si Windows SmartScreen avisa que el ejecutable no tiene firma comercial, elige “Más información” → “Ejecutar de todas formas”.</p>
             <div class="spacer"></div>
-            <a class="btn primary" href="./">Abrir la aplicación</a>
+            <a class="btn success" href="./GarPoz.exe" download>Descargar GarPoz.exe</a>
+            <a class="btn primary" href="./">Abrir GarPoz ahora</a>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">☁️</div>
+            <span class="tag green">Una sola base para todos</span>
+            <h3>Base de datos compartida</h3>
+            <p>Para que la PC, la tablet y el celular usen exactamente los mismos datos, sin registrar todo dos veces.</p>
+            <ol>
+              <li>Crea un proyecto gratis en <strong>supabase.com</strong>.</li>
+              <li>En GarPoz entra a <strong>Configuración → Base de datos compartida entre dispositivos</strong>, copia el SQL de instalación y ejecútalo en Supabase (SQL Editor → Run).</li>
+              <li>Pega la URL del proyecto y la clave <em>anon public</em> (o <em>publishable</em>) y pulsa <strong>Crear espacio y conectar este dispositivo</strong>.</li>
+              <li>En los demás dispositivos abre el <strong>enlace de conexión</strong> (o pega el código); los cambios se sincronizan solos en segundos.</li>
+            </ol>
+            <div class="spacer"></div>
+            <a class="btn primary" href="./">Abrir GarPoz y configurarla</a>
           </article>
 
           <article class="card">
             <div class="card-icon">📱</div>
             <span class="tag green">Teléfono / Tablet</span>
             <h3>Instalar como app</h3>
-            <p>Agrega GarPoz a la pantalla de inicio de tu teléfono para abrirla a pantalla completa, como cualquier otra app.</p>
+            <p>Agrega GarPoz a la pantalla de inicio de tu teléfono o tablet para abrirla a pantalla completa, como cualquier otra app.</p>
             <ol>
               <li><strong>Android (Chrome):</strong> menú ⋮ → “Instalar aplicación” o “Agregar a pantalla de inicio”.</li>
-              <li><strong>iPhone (Safari):</strong> Compartir → “Agregar a pantalla de inicio”.</li>
-              <li>También puedes descargar el ZIP y abrirlo cuando quieras.</li>
+              <li><strong>iPhone / iPad (Safari):</strong> Compartir → “Agregar a pantalla de inicio”.</li>
+              <li>Al abrirla, conecta el mismo enlace de la base compartida.</li>
             </ol>
             <div class="spacer"></div>
             <button class="btn success" id="installBtn2" type="button" hidden>Instalar app</button>
             <a class="btn primary" href="./">Abrir en este dispositivo</a>
           </article>
-
-          <article class="card">
-            <div class="card-icon">⬇️</div>
-            <span class="tag">Para desarrollar / copia local</span>
-            <h3>Descargar el proyecto</h3>
-            <p>Descarga el código fuente completo desde GitHub en tu laptop o teléfono y ejecútalo localmente con Node.js.</p>
-            <ol>
-              <li>Descarga el archivo ZIP.</li>
-              <li>Descomprímelo y abre la carpeta.</li>
-              <li>Ejecuta <code>npm install</code> y luego <code>npm run dev</code>.</li>
-            </ol>
-            <div class="spacer"></div>
-            <a class="btn" href="https://github.com/LiaLissS/garpoz-app/archive/refs/heads/main.zip" target="_blank" rel="noreferrer">Descargar ZIP del proyecto</a>
-            <a class="btn ghost" href="https://github.com/LiaLissS/garpoz-app" target="_blank" rel="noreferrer">Abrir repositorio en GitHub</a>
-          </article>
         </div>
 
         <div class="steps">
-          <h3>¿Cómo empezar en 3 pasos?</h3>
+          <h3>¿Cómo empezar en 4 pasos?</h3>
           <div class="steps-grid">
             <div class="step">
               <div class="step-num">1</div>
               <div>
-                <h4>Abre la aplicación</h4>
-                <p>Entra desde el botón “Abrir GarPoz ahora”. Ya viene con datos de ejemplo para probar ventas, inventario y reportes.</p>
+                <h4>Abre GarPoz en la PC definitiva</h4>
+                <p>Entra con “Abrir GarPoz ahora” o descarga GarPoz.exe. La base arranca limpia: registra tus productos, proveedores y categorías una sola vez; todo se guarda automáticamente.</p>
               </div>
             </div>
             <div class="step">
               <div class="step-num">2</div>
               <div>
-                <h4>Instálala en tu teléfono (opcional)</h4>
-                <p>En Android usa el menú del navegador; en iPhone usa Compartir → Agregar a pantalla de inicio. Se abrirá como app independiente.</p>
+                <h4>Conecta la base compartida</h4>
+                <p>En Configuración → “Base de datos compartida entre dispositivos” crea el proyecto gratis de Supabase, pega el SQL y crea el espacio. Este dispositivo sube sus datos a la nube.</p>
               </div>
             </div>
             <div class="step">
               <div class="step-num">3</div>
               <div>
-                <h4>Guarda el proyecto en tu laptop</h4>
-                <p>Descarga el ZIP desde GitHub para tener una copia del código, o clónalo con <code>git clone</code> si vas a modificarlo.</p>
+                <h4>Conecta los demás dispositivos</h4>
+                <p>Copia el enlace de conexión en la PC y ábrelo en la tablet, el celular o la otra PC (o pega el código en Configuración). Los datos llegan solos y no se duplica nada; si no hay internet, sigue vendiendo y se sincroniza después.</p>
               </div>
             </div>
             <div class="step">
               <div class="step-num">4</div>
               <div>
-                <h4>Configura tu impresora y formato</h4>
-                <p>Dentro de la app entra a Configuración para ajustar tus datos fiscales, logo, IVA y formato HTML del ticket.</p>
+                <h4>Instálala y respalda</h4>
+                <p>En la PC definitiva instálala como app (Edge/Chrome) o usa GarPoz.exe. Configura tu impresora, logo y formato de ticket; descarga un respaldo .json de vez en cuando desde Configuración.</p>
               </div>
             </div>
           </div>
+          <p class="section-sub" style="margin:18px 0 0; font-size:13px;">¿Eres desarrollador? Descarga el <a href="https://github.com/LiaLissS/garpoz-app/archive/refs/heads/main.zip" target="_blank" rel="noreferrer" style="color: var(--primary); font-weight: 600;">proyecto completo en ZIP</a> o clónalo desde <a href="https://github.com/LiaLissS/garpoz-app" target="_blank" rel="noreferrer" style="color: var(--primary); font-weight: 600;">GitHub</a> y ejecútalo con <code>npm install</code> y <code>npm run dev</code>.</p>
         </div>
 
         <div class="share-box">
@@ -353,7 +356,7 @@
       else if (isIOS) pill.textContent = '📱 Estás en iPhone / iPad — puedes agregarla a tu pantalla de inicio'
       else if (isAndroid) pill.textContent = '📱 Estás en Android — puedes instalarla como app'
       else if (isMobile) pill.textContent = '📱 Estás en un dispositivo móvil — puedes agregarla a tu pantalla de inicio'
-      else pill.textContent = '💻 Estás en computadora — ábrela en línea o descarga el proyecto'
+      else pill.textContent = '💻 Estás en computadora — instálala como app o descarga GarPoz.exe'
 
       var deferredPrompt = null
       var installBtns = [document.getElementById('installBtn'), document.getElementById('installBtn2')]

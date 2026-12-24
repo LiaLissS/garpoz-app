@@ -132,3 +132,24 @@ export interface ActivityItem {
   amount?: number
   text: string
 }
+
+export type PrinterSettings = {
+  name: string
+  width: '58' | '80'
+  copies: number
+  autoPrint: boolean
+  template: string
+  logo: string
+  businessName: string
+  slogan: string
+  address: string
+  phone: string
+  ivaRate: number
+  season: string
+}
+
+export type TicketTemplate = {
+  id: string
+  name: string
+  html: string
+}
