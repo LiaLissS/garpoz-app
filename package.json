@@ -1,16 +1,74 @@
 {
   "name": "garpoz-web",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "GarPoz — Punto de venta e inventario",
+  "author": "GarPoz",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "build:pages": "tsc -b && vite build && node scripts/copy-docs.mjs",
+    "build:exe": "npm run build && electron-builder --win nsis --x64 --publish never",
+    "electron:dev": "electron .",
     "lint": "oxlint",
     "preview": "vite preview"
   },
+  "build": {
+    "appId": "com.garpoz.pos",
+    "productName": "GarPoz",
+    "copyright": "GarPoz",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "scripts/garpoz.ico",
+        "to": "garpoz.ico"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "scripts/garpoz.ico",
+      "artifactName": "GarPoz-Setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "GarPoz",
+      "installerIcon": "scripts/garpoz.ico",
+      "uninstallerIcon": "scripts/garpoz.ico",
+      "installerHeaderIcon": "scripts/garpoz.ico",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "LiaLissS",
+        "repo": "garpoz-app",
+        "releaseType": "release"
+      }
+    ]
+  },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -20,6 +78,8 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "oxlint": "^1.97.0",
     "tailwindcss": "^4.3.5",
     "typescript": "~7.0.2",

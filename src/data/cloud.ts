@@ -1,5 +1,6 @@
 import type { PrinterSettings, TicketTemplate } from '../types'
 import { BACKUP_FORMAT, getMetaValue, openDatabase, parseBackup, saveMetaValue, SCHEMA_VERSION, type CollectionMap } from './db'
+import { DEFAULT_CLOUD_CONFIG } from './cloudDefaults'
 
 /**
  * Sincronización multidispositivo de GarPoz usando Supabase (PostgreSQL + PostgREST).
@@ -40,6 +41,7 @@ export type CloudPushResult =
 
 export const CLOUD_META_KEYS = {
   config: 'cloudConfig',
+  optOut: 'cloudOptOut',
   base: 'cloudBase',
   revision: 'cloudRevision',
 } as const
@@ -222,6 +224,11 @@ export function normalizeCloudConfig(raw: unknown): CloudConfig | null {
   return { url, anonKey, roomId, roomKey }
 }
 
+/** Base compartida preconfigurada de GarPoz (se usa sola en dispositivos nuevos). */
+export function defaultCloudConfig(): CloudConfig | null {
+  return normalizeCloudConfig(DEFAULT_CLOUD_CONFIG)
+}
+
 function randomToken(bytes: number): string {
   const arr = new Uint8Array(bytes)
   crypto.getRandomValues(arr)
@@ -274,9 +281,13 @@ export function decodeCloudCode(input: string): CloudConfig | null {
   }
 }
 
+export const PUBLIC_APP_URL = 'https://lialisss.github.io/garpoz-app/'
+
 export function buildCloudLink(config: CloudConfig): string {
   if (typeof window === 'undefined') return encodeCloudCode(config)
-  return `${window.location.origin}${window.location.pathname}#nube=${encodeCloudCode(config)}`
+  const inBrowser = window.location.protocol === 'http:' || window.location.protocol === 'https:'
+  const base = inBrowser ? `${window.location.origin}${window.location.pathname}` : PUBLIC_APP_URL
+  return `${base}#nube=${encodeCloudCode(config)}`
 }
 
 export function sameCloudConfig(a: CloudConfig | null, b: CloudConfig | null): boolean {
@@ -674,12 +685,15 @@ export function payloadHasUserData(payload: CloudPayload): boolean {
 
 export async function loadCloudState(): Promise<{ config: CloudConfig | null; base: CloudPayload | null; revision: number }> {
   const db = await openDatabase()
-  const [rawConfig, rawBase, rawRevision] = await Promise.all([
+  const [rawConfig, rawOptOut, rawBase, rawRevision] = await Promise.all([
     getMetaValue<unknown>(db, CLOUD_META_KEYS.config),
+    getMetaValue<unknown>(db, CLOUD_META_KEYS.optOut),
     getMetaValue<unknown>(db, CLOUD_META_KEYS.base),
     getMetaValue<unknown>(db, CLOUD_META_KEYS.revision),
   ])
-  const config = normalizeCloudConfig(rawConfig)
+  // Dispositivo nuevo (sin configuración guardada): se conecta solo a la base compartida de GarPoz.
+  // Si el usuario desconectó este dispositivo a propósito, se respeta su copia local.
+  const config = normalizeCloudConfig(rawConfig) ?? (rawOptOut === true ? null : defaultCloudConfig())
   let base: CloudPayload | null = null
   if (config && rawBase) {
     try { base = parseCloudPayload(rawBase) } catch { base = null }
@@ -689,7 +703,10 @@ export async function loadCloudState(): Promise<{ config: CloudConfig | null; ba
 }
 
 export async function saveCloudConfig(config: CloudConfig | null): Promise<void> {
-  await saveMetaValue(CLOUD_META_KEYS.config, config)
+  await Promise.all([
+    saveMetaValue(CLOUD_META_KEYS.config, config),
+    saveMetaValue(CLOUD_META_KEYS.optOut, config ? false : true),
+  ])
 }
 
 export async function saveCloudBase(base: CloudPayload | null, revision: number): Promise<void> {

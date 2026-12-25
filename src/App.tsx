@@ -2,7 +2,7 @@
 import { TODAY, isoDate } from './data/clock'
 import { buildBackup, DB_NAME, loadDatabase, parseBackup, restoreDatabase, saveCollection, saveMetaValue, SCHEMA_VERSION, type DatabaseSnapshot, type GarpozBackup } from './data/db'
 import {
-  buildCloudLink, cloudPull, cloudPush, createCloudPayload, decodeCloudCode, emptyCloudPayload,
+  buildCloudLink, cloudPull, cloudPush, createCloudPayload, decodeCloudCode, defaultCloudConfig, emptyCloudPayload,
   encodeCloudCode, generateRoomId, generateRoomKey, loadCloudState, mergeCloudPayloads,
   normalizeCloudConfig, payloadHasUserData, payloadsEqual, saveCloudBase, saveCloudConfig,
   sameCloudConfig, CLOUD_SQL, type CloudConfig, type CloudPayload, type CloudPullResult,
@@ -503,7 +503,7 @@ export default function App() {
   const [cloudFormUrl, setCloudFormUrl] = useState('')
   const [cloudFormKey, setCloudFormKey] = useState('')
   const [cloudCodeInput, setCloudCodeInput] = useState('')
-  const [showCloudHelp, setShowCloudHelp] = useState(true)
+  const [showCloudHelp, setShowCloudHelp] = useState(false)
   const [confirmCloudDisconnect, setConfirmCloudDisconnect] = useState(false)
   const [pendingCloudJoin, setPendingCloudJoin] = useState<PendingCloudJoin | null>(null)
   const [alertsOpen, setAlertsOpen] = useState(false)
@@ -1216,16 +1216,44 @@ export default function App() {
     const revision = pulled.revision
     const local = buildLocalPayload()
 
-    // Sin base local (conexión recuperada o base incompleta): la nube manda si ya tiene datos.
+    // Sin base local (dispositivo nuevo o conexión recuperada): la nube manda si ya tiene datos.
     if (!storedBase) {
-      if (payloadHasUserData(remote) || !payloadHasUserData(local)) {
+      const localHasData = payloadHasUserData(local)
+      const remoteHasData = payloadHasUserData(remote)
+      if (!localHasData) {
         if (!payloadsEqual(local, remote)) applyCloudPayload(remote)
         await finishSynced(remote, revision)
         return true
       }
-      const pushed = await cloudPush(cfg, local, revision)
-      if (!pushed.ok) throw new Error('La nube cambió mientras se conectaba. Se reintentará automáticamente.')
-      await finishSynced(local, pushed.revision)
+      if (!remoteHasData) {
+        const pushed = await cloudPush(cfg, local, revision)
+        if (!pushed.ok) throw new Error('La nube cambió mientras se conectaba. Se reintentará automáticamente.')
+        await finishSynced(local, pushed.revision)
+        return true
+      }
+      if (payloadsEqual(local, remote)) {
+        await finishSynced(remote, revision)
+        return true
+      }
+      // Hay datos distintos en este dispositivo y en la nube: se combinan sin borrar nada.
+      let target = mergeCloudPayloads(emptyCloudPayload(), local, remote)
+      let baseRemote = remote
+      let baseRevision = revision
+      let pushed = await cloudPush(cfg, target, baseRevision)
+      let attempts = 0
+      while (!pushed.ok && attempts < 5) {
+        attempts += 1
+        target = mergeCloudPayloads(baseRemote, target, pushed.payload)
+        baseRemote = pushed.payload
+        baseRevision = pushed.revision
+        pushed = await cloudPush(cfg, target, baseRevision)
+      }
+      if (!pushed.ok) throw new Error('No se pudieron combinar los datos con la nube. Se reintentará automáticamente.')
+      const latestLocal = buildLocalPayload()
+      const nextLocal = payloadsEqual(local, latestLocal) ? target : mergeCloudPayloads(local, latestLocal, target)
+      await finishSynced(target, pushed.revision)
+      if (cloudRef.current.config !== cfg) return true
+      if (!payloadsEqual(latestLocal, nextLocal)) applyCloudPayload(nextLocal)
       return true
     }
 
@@ -1358,6 +1386,14 @@ export default function App() {
       return
     }
     setPendingCloudJoin({ config, pulled })
+  }
+
+  function connectPresetCloud() {
+    void withCloudAction(async () => {
+      const config = defaultCloudConfig()
+      if (!config) throw new Error('No hay una base compartida preconfigurada.')
+      await prepareJoin(config)
+    })
   }
 
   function connectWithCode(raw: string) {
@@ -3481,7 +3517,7 @@ export default function App() {
                       <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">cloud_sync</span>
                       <span>Base de datos compartida entre dispositivos</span>
                     </h3>
-                    <p className="font-body text-body-sm text-on-surface-variant mt-gutter-xs">Conecta un proyecto gratuito de Supabase para que la PC, tablet o celular usen <span className="font-medium text-on-surface">la misma base de datos</span>. Cada dispositivo guarda una copia local y sincroniza automáticamente: si se corta internet, puede seguir vendiendo y luego sube los cambios. No hace falta registrar los productos dos veces.</p>
+                    <p className="font-body text-body-sm text-on-surface-variant mt-gutter-xs">{cloudConfig ? 'La base compartida de GarPoz ya está configurada: la PC, la tablet y el celular usan la misma base de datos y se sincronizan automáticamente en segundos. Cada dispositivo guarda una copia local: si se corta internet, puede seguir vendiendo y luego sube los cambios. No hace falta registrar los productos dos veces.' : 'Este dispositivo está usando solo su copia local. Vuelve a conectar la base compartida para sincronizar productos, ventas y existencias con la PC, tablet y celular.'}</p>
                   </div>
                   <span className={`shrink-0 px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${!cloudConfig ? 'bg-surface-container text-on-surface-variant' : cloudStatus.state === 'error' ? 'bg-error-container text-on-error-container' : cloudStatus.state === 'syncing' ? 'bg-info-container text-on-info-container' : 'bg-success-container text-on-success-container'}`}>
                     {!cloudConfig ? 'Solo este dispositivo' : cloudStatus.state === 'error' ? 'Sin conexión' : cloudStatus.state === 'syncing' ? 'Sincronizando…' : 'Sincronizado'}
@@ -3490,11 +3526,23 @@ export default function App() {
 
                 {!cloudConfig ? (
                   <>
+                    {defaultCloudConfig() && (
+                      <div className="rounded border border-outline-variant bg-surface-container-lowest p-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm">
+                        <div className="min-w-0 flex-1">
+                          <p className="font-label text-label-md text-on-surface">Base compartida de GarPoz</p>
+                          <p className="font-body text-body-sm text-on-surface-variant">Ya está creada y lista en Supabase. Vuelve a conectar este dispositivo para sincronizar tus productos, ventas y existencias con la PC, tablet y celular.</p>
+                        </div>
+                        <button type="button" onClick={connectPresetCloud} disabled={cloudBusy} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container disabled:opacity-60">
+                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">cloud_sync</span>
+                          <span>{cloudBusy ? 'Conectando…' : 'Reconectar base compartida'}</span>
+                        </button>
+                      </div>
+                    )}
                     <div className="rounded border border-outline-variant bg-surface-container-lowest p-gutter-sm flex flex-col gap-gutter-sm">
                       <button type="button" onClick={() => setShowCloudHelp((v) => !v)} className="flex items-center justify-between gap-gutter-sm text-left" aria-expanded={showCloudHelp}>
                         <span className="font-label text-label-md text-on-surface flex items-center gap-gutter-xs">
                           <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">help</span>
-                          <span>Preparar Supabase gratis (solo una vez)</span>
+                          <span>Opciones avanzadas: otro proyecto de Supabase</span>
                         </span>
                         <span className="material-symbols-outlined text-title-md text-on-surface-variant" aria-hidden="true">{showCloudHelp ? 'expand_less' : 'expand_more'}</span>
                       </button>
@@ -3571,7 +3619,7 @@ export default function App() {
                         <span>{cloudStatus.state === 'syncing' ? 'Sincronizando…' : 'Sincronizar ahora'}</span>
                       </button>
                     </div>
-                    <p className="font-body text-body-sm text-on-surface-variant">Los cambios hechos en un dispositivo conectado llegan solos a los demás en pocos segundos. Para conectar otro dispositivo, ábrele el enlace o pégale el código; no necesitas volver a crear productos ni ventas.</p>
+                    <p className="font-body text-body-sm text-on-surface-variant">Los cambios hechos en un dispositivo conectado llegan solos a los demás en pocos segundos. Cualquier dispositivo que abra GarPoz se conecta automáticamente a esta misma base; también puedes compartir el enlace o el código.</p>
                     <div className="flex flex-wrap gap-gutter-sm">
                       <button type="button" onClick={() => { void copyToClipboard(cloudLink, 'Enlace de conexión copiado.') }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container">
                         <span className="material-symbols-outlined text-title-md" aria-hidden="true">link</span>

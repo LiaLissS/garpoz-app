@@ -1,5 +1,5 @@
 // Service worker básico de GarPoz: permite instalar la app en el teléfono y abrirla sin conexión.
-const CACHE = 'garpoz-v3'
+const CACHE = 'garpoz-v4'
 const ASSETS = [
   './',
   './index.html',
@@ -29,7 +29,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return
   const url = new URL(request.url)
   if (url.origin !== self.location.origin) return
-  // El lanzador ejecutable siempre se descarga desde la red para no quedar atrapado en caché.
+  // El instalador ejecutable siempre se descarga desde la red para no quedar atrapado en caché.
   if (url.pathname.toLowerCase().endsWith('.exe')) return
 
   if (request.mode === 'navigate') {

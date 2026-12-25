@@ -10,40 +10,46 @@ Aplicación web de punto de venta, inventario, compras, combos, cuentas por cobr
 
 La app funciona en computadora, tablet y teléfono. En el teléfono se puede instalar como app (PWA) desde el menú del navegador (“Instalar aplicación” o “Agregar a pantalla de inicio”).
 
-## Instalar en la PC definitiva (actualizable)
+## Instalar en Windows (instalador .exe con actualización automática)
 
-- **App instalable (PWA):** en Microsoft Edge o Chrome abre la app y elige **Instalar aplicación** (icono de instalar en la barra de direcciones o menú ⋮ → Aplicaciones → Instalar este sitio como aplicación). Queda con acceso directo en Inicio/Escritorio y ventana propia, y se actualiza automáticamente al abrirla con internet.
-- **GarPoz.exe:** lanzador de Windows publicado en `docs/GarPoz.exe` y descargable desde `descargar.html`. Abre GarPoz en una ventana independiente usando Microsoft Edge o Google Chrome (si no encuentra ninguno, abre el navegador predeterminado). No guarda una copia vieja del programa: siempre carga la versión publicada en línea, así que se actualiza solo. Al ser un ejecutable sin firma comercial, Windows puede mostrar SmartScreen (“Más información” → “Ejecutar de todas formas”).
-  - Código fuente: `scripts/GarPozLauncher.cs`. Para regenerarlo con el compilador de .NET Framework 4:
-    ```powershell
-    C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /optimize+ /win32icon:scripts\garpoz.ico /out:public\GarPoz.exe scripts\GarPozLauncher.cs
-    ```
-    El icono `scripts/garpoz.ico` se generó a partir de `public/icon-512.png`.
+- **Descarga:** botón “Descargar GarPoz-Setup.exe” en https://lialisss.github.io/garpoz-app/descargar.html (descarga directa: https://github.com/LiaLissS/garpoz-app/releases/latest/download/GarPoz-Setup.exe). Es un instalador NSIS real, no un ZIP: instala la app completa con el icono de GarPoz, acceso directo en el escritorio y en el menú de inicio.
+- **Actualización automática:** la app revisa si hay una versión nueva al abrir y cada 30 minutos (también desde el menú **GarPoz → Buscar actualizaciones…**). La descarga en segundo plano con `electron-updater` desde GitHub Releases y muestra un aviso: **“Instalar ahora”** (se reinicia y actualiza al momento) o **“Más tarde”** (se instala automáticamente al cerrar).
+- **App web instalable (PWA):** en Microsoft Edge o Chrome también se puede elegir **Instalar aplicación**; en Android/iOS se agrega a la pantalla de inicio. La app web se actualiza sola al abrirla con internet.
+- **SmartScreen:** el ejecutable no tiene firma comercial, así que Windows puede avisar; elige “Más información” → “Ejecutar de todas formas”.
+- **Código:** `electron/main.cjs` (ventana propia con protocolo `app://`, icono, menú y actualizador). Icono: `scripts/garpoz.ico`.
 
-## Base de datos compartida (multidispositivo)
+### Compilar y publicar una versión nueva
 
-La sincronización entre dispositivos usa un proyecto gratuito de **Supabase** (PostgreSQL + RPC) y se configura una sola vez desde la propia app. Cliente y SQL en `src/data/cloud.ts`.
+```powershell
+# 1. Sube la versión en package.json (por ejemplo 1.0.1) y compila el instalador
+npm run build:exe
+# Genera en release/: GarPoz-Setup.exe, GarPoz-Setup.exe.blockmap y latest.yml
 
-1. Crear un proyecto en https://supabase.com (elige la región más cercana).
-2. En GarPoz, ir a **Configuración → “Base de datos compartida entre dispositivos” → “Copiar SQL de instalación”** y ejecutarlo en Supabase → **SQL Editor → New query → Run**. El SQL crea `garpoz_private.rooms` (una fila por espacio de negocio), activa RLS, revoca el acceso directo a la tabla y publica las funciones `garpoz_pull` y `garpoz_push` (SECURITY DEFINER, validan la clave del espacio con SHA-256 y usan bloqueo optimista por revisión).
-3. Pegar la **Project URL** y la clave **anon public / publishable** y pulsar **“Crear espacio y conectar este dispositivo”**. Se suben los datos locales y se genera un **enlace/código de conexión** (`.../#nube=...`).
-4. En los demás dispositivos abrir ese enlace (o pegar el código en Configuración). Si el dispositivo ya tenía datos propios, se elige **“Combinar ambos”** o **“Usar solo la nube”**. No hace falta volver a capturar productos ni ventas.
+# 2. Publica los archivos como Release de GitHub (el actualizador los consulta)
+gh release create v1.0.1 release/GarPoz-Setup.exe release/GarPoz-Setup.exe.blockmap release/latest.yml --title "GarPoz 1.0.1" --notes "Novedades..."
+```
+
+El nombre de artefacto es fijo (`GarPoz-Setup.exe`), por lo que el enlace `/releases/latest/download/GarPoz-Setup.exe` siempre entrega la última versión y `latest.yml` le indica al actualizador qué versión, tamaño y SHA-512 descargar.
+
+## Base de datos compartida (Supabase, ya configurada)
+
+La sincronización entre dispositivos usa **Supabase** (PostgreSQL + RPC) y ya viene configurada de fábrica en `src/data/cloudDefaults.ts` (proyecto `jpbrjsgwbhmvnhmolutn`, región `us-west-1`). La app publicada y el instalador de Windows se conectan solos a la misma base compartida: no hay que crear proyectos, ejecutar SQL ni pegar claves en cada dispositivo.
+
+- En un dispositivo nuevo (sin configuración guardada), `loadCloudState()` en `src/data/cloud.ts` usa la configuración por defecto y la app empieza a sincronizar automáticamente. Si el usuario desconecta el dispositivo a propósito, se guarda la marca `cloudOptOut` y se respeta la copia local; desde Configuración puede volver a conectarse con “Reconectar base compartida”.
+- Si el dispositivo ya tenía datos locales, al conectarse por primera vez se combinan con los de la nube sin borrar nada.
+- El SQL de instalación sigue disponible en `CLOUD_SQL` (`src/data/cloud.ts`) y en Configuración → Opciones avanzadas, por si se quiere crear otro proyecto de Supabase. Crea `garpoz_private.rooms` (una fila por espacio), activa RLS, revoca el acceso directo a la tabla y publica `garpoz_pull` y `garpoz_push` (SECURITY DEFINER, validan la clave del espacio con SHA-256 y usan bloqueo optimista por revisión).
+- También se puede conectar otro espacio con un enlace o código `.../#nube=...` (Configuración → Opciones avanzadas). Si el dispositivo ya tenía datos propios, se elige **“Combinar ambos”** o **“Usar solo la nube”**.
+- **Privacidad:** la clave del espacio (`roomKey`) viaja dentro de la app publicada; la protección evita escrituras accidentales o de terceros que no conozcan el espacio, pero no sustituye autenticación por usuario. Comparte el enlace/código solo con personas de confianza.
 
 Funcionamiento:
 
 - Cada dispositivo mantiene su copia local en IndexedDB (`garpoz_production`) y sincroniza automáticamente al abrir, cada ~8 segundos mientras la pestaña está visible, al enfocar la ventana, al recuperar internet y ~0.9 segundos después de cada cambio local.
 - La combinación es por identificador y por campo (3-way merge contra la última versión sincronizada). Las existencias se suman de forma aditiva cuando dos dispositivos venden o compran a la vez, y si dos dispositivos sin conexión generan el mismo folio, los duplicados se renumeran de forma determinista.
 - Si otro dispositivo guardó antes, el bloqueo optimista devuelve conflicto, se vuelve a combinar y se reintenta. Si no hay internet, los cambios permanecen en la copia local y se reintentan solos; el icono de nube en la barra superior (junto a Alertas) indica el estado.
-- El enlace `#nube=` incluye URL, clave anon, id del espacio y clave del espacio en base64url dentro del fragmento (no se envía al servidor). Debe compartirse solo con personas de confianza.
 - Si el espacio se borrara en la nube, el siguiente dispositivo conectado lo vuelve a crear con sus datos locales.
 - Notas: el plan gratuito de Supabase pausa proyectos inactivos (~1 semana sin uso); los datos se conservan y se reanudan desde el panel. Restaurar un respaldo en un dispositivo conectado también reemplaza los datos de la nube (la app lo advierte antes de confirmar).
 
-## Descargar el proyecto
-
-Desde GitHub:
-
-- **ZIP (rama main):** https://github.com/LiaLissS/garpoz-app/archive/refs/heads/main.zip
-- **Clonar con Git:**
+## Clonar el proyecto
 
 ```bash
 git clone https://github.com/LiaLissS/garpoz-app.git
@@ -61,6 +67,8 @@ Luego abre `http://localhost:5173/`.
 | `npm run dev` | Servidor de desarrollo con recarga en caliente |
 | `npm run build` | Compila TypeScript y genera la versión de producción en `dist/` |
 | `npm run build:pages` | Compila y copia el sitio a `docs/` para GitHub Pages |
+| `npm run build:exe` | Compila la web y genera el instalador Windows en `release/` |
+| `npm run electron:dev` | Abre la app de escritorio con Electron usando `dist/` |
 | `npm run preview` | Sirve la compilación de producción localmente |
 | `npm run lint` | Revisión estática con Oxlint |
 
@@ -94,7 +102,7 @@ Luego abre `http://localhost:5173/`.
 
 ## Despliegue
 
-La app se publica en **GitHub Pages** desde la carpeta `docs/` de la rama `main`. Para actualizar la versión publicada después de un cambio:
+La app web se publica en **GitHub Pages** desde la carpeta `docs/` de la rama `main`. Para actualizar la versión publicada después de un cambio de la web:
 
 ```bash
 npm run build:pages
@@ -103,4 +111,4 @@ git commit -m "build: actualizar sitio publicado"
 git push
 ```
 
-La configuración de Vite usa `base: './'` para que los recursos funcionen en la subcarpeta de GitHub Pages y en cualquier hosting estático. `public/descargar.html` es la página de descarga e instalación (PWA).
+El instalador de Windows se publica aparte como Release de GitHub (`npm run build:exe` y `gh release create ...`, ver arriba); el código de `docs/` no contiene el instalador para no exceder los límites de GitHub Pages. La configuración de Vite usa `base: './'` para que los recursos funcionen en la subcarpeta de GitHub Pages, en Electron (`app://`) y en cualquier hosting estático. `public/descargar.html` es la página de descarga e instalación.
