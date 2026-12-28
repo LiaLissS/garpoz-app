@@ -16,6 +16,7 @@ La app funciona en computadora, tablet y teléfono. En el teléfono se puede ins
 - **Actualización automática:** la app revisa si hay una versión nueva al abrir y cada 30 minutos (también desde el menú **GarPoz → Buscar actualizaciones…**). La descarga en segundo plano con `electron-updater` desde GitHub Releases y muestra un aviso: **“Instalar ahora”** (se reinicia y actualiza al momento) o **“Más tarde”** (se instala automáticamente al cerrar).
 - **App web instalable (PWA):** en Microsoft Edge o Chrome también se puede elegir **Instalar aplicación**; en Android/iOS se agrega a la pantalla de inicio. La app web se actualiza sola al abrirla con internet.
 - **SmartScreen:** el ejecutable no tiene firma comercial, así que Windows puede avisar; elige “Más información” → “Ejecutar de todas formas”.
+- **Con o sin internet:** el instalador incluye dentro la app web, las fuentes y los iconos (`public/fonts`), así que GarPoz abre y permite vender sin conexión usando la copia local; al volver internet sincroniza automáticamente con Supabase. La app web/PWA también guarda en caché esos recursos después de la primera carga.
 - **Código:** `electron/main.cjs` (ventana propia con protocolo `app://`, icono, menú y actualizador). Icono: `scripts/garpoz.ico`.
 
 ### Compilar y publicar una versión nueva

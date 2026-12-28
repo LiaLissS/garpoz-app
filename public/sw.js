@@ -1,5 +1,5 @@
 // Service worker básico de GarPoz: permite instalar la app en el teléfono y abrirla sin conexión.
-const CACHE = 'garpoz-v4'
+const CACHE = 'garpoz-v5'
 const ASSETS = [
   './',
   './index.html',
@@ -8,6 +8,12 @@ const ASSETS = [
   './garpoz-logo.png',
   './icon-192.png',
   './icon-512.png',
+  './fonts/fonts.css',
+  './fonts/alata-latin.woff2',
+  './fonts/instrument-sans-latin.woff2',
+  './fonts/source-code-pro-400-latin.woff2',
+  './fonts/source-code-pro-500-latin.woff2',
+  './fonts/material-symbols-outlined.woff2',
 ]
 
 self.addEventListener('install', (event) => {
