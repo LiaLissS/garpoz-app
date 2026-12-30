@@ -22,12 +22,12 @@ La app funciona en computadora, tablet y teléfono. En el teléfono se puede ins
 ### Compilar y publicar una versión nueva
 
 ```powershell
-# 1. Sube la versión en package.json (por ejemplo 1.0.1) y compila el instalador
+# 1. Sube la versión en package.json (por ejemplo 1.0.2) y compila el instalador
 npm run build:exe
 # Genera en release/: GarPoz-Setup.exe, GarPoz-Setup.exe.blockmap y latest.yml
 
 # 2. Publica los archivos como Release de GitHub (el actualizador los consulta)
-gh release create v1.0.1 release/GarPoz-Setup.exe release/GarPoz-Setup.exe.blockmap release/latest.yml --title "GarPoz 1.0.1" --notes "Novedades..."
+gh release create v1.0.2 release/GarPoz-Setup.exe release/GarPoz-Setup.exe.blockmap release/latest.yml --title "GarPoz 1.0.2" --notes "Novedades..."
 ```
 
 El nombre de artefacto es fijo (`GarPoz-Setup.exe`), por lo que el enlace `/releases/latest/download/GarPoz-Setup.exe` siempre entrega la última versión y `latest.yml` le indica al actualizador qué versión, tamaño y SHA-512 descargar.
@@ -72,6 +72,7 @@ Luego abre `http://localhost:5173/`.
 | `npm run electron:dev` | Abre la app de escritorio con Electron usando `dist/` |
 | `npm run preview` | Sirve la compilación de producción localmente |
 | `npm run lint` | Revisión estática con Oxlint |
+| `npm test` | Pruebas automáticas (Vitest + Testing Library) |
 
 ## Módulos
 
@@ -79,11 +80,15 @@ Luego abre `http://localhost:5173/`.
 - **Registro (POS):** lector de código de barras (modo teclado SICAR), carrito con teclado, combos, descuentos, pagos en efectivo/tarjeta/transferencia/por pagar/mixto, ticket HTML e impresión.
 - **Ventas:** historial, filtros, detalle, reimpresión, cancelación con devolución de stock y registro de cambios.
 - **Inventario:** productos, movimientos, proveedores y compras (pestañas en un mismo panel).
+  - Al capturar un producto se avisa al instante si el código de barras ya existe; las marcas se sugieren con una lista que crece con los productos registrados.
+  - La unidad se elige de una lista (`pieza`, `kg`, `g`, `litro`, `ml`, `paquete`, `caja`); los datos heredados con `grm` o `mil` se interpretan como `g` y `ml`.
+  - El botón **Acciones** de cada producto permite corregir precio/costo al momento o editar su información (nombre, categoría, marca, precios, unidad, fechas) conservando proveedor, existencias e identificador.
+  - Las compras se pueden eliminar con confirmación: si están recibidas revierte las existencias (y bloquea la eliminación si alguna ya se vendió); los borradores y canceladas se eliminan sin tocar existencias. Las compras canceladas y los borradores quedan registrados en actividad.
 - **Combos de salida:** creación dinámica, recomendación con los 5 productos menos vendidos, edición, activación/desactivación y cálculo de precio sugerido a costo de compra.
 - **Por cobrar:** saldos pendientes por persona, abonos y liquidaciones.
-- **Reportes:** por semana, rango específico e historial completo con gráfica de ventas por año.
-- **Cortes:** corte de caja, historial y detalle.
-- **Configuración:** datos del negocio, IVA, impresora, formato HTML del ticket, logo, temporadas, vista previa, base de datos compartida (Supabase) y respaldos.
+- **Reportes:** por semana, rango específico e historial completo con gráfica de ventas por año y botón **Imprimir reporte** (periodo, IVA, totales, métodos de pago, top 5 productos y hasta 150 ventas).
+- **Cortes:** corte de caja, historial y detalle; un corte se puede eliminar con confirmación sin modificar las ventas (el corte del día vuelve a estar disponible).
+- **Configuración:** datos del negocio, IVA (16 % tasa general, 8 % región frontera, 0 % exento u otro porcentaje), impresora, formato HTML del ticket, logo, temporadas, vista previa compacta, base de datos compartida (Supabase) y respaldos.
 
 ## Ticket e impresión
 
@@ -91,13 +96,16 @@ Luego abre `http://localhost:5173/`.
 - El formato del ticket es HTML editable con marcadores como `{{logo}}`, `{{negocio}}`, `{{folio}}`, `{{fecha}}`, `{{hora}}`, `{{items}}`, `{{descuentoBloque}}`, `{{subtotal}}`, `{{iva}}`, `{{total}}`, `{{recibido}}`, `{{cambio}}` y `{{articulos}}`.
 - Se puede cargar un archivo HTML propio: la app detecta logo, datos del negocio, folio, fecha, método de pago, artículos y totales para convertirlos en variables.
 - Incluye formatos de temporada (Clásico GARPOZ, Navidad, Día de Muertos, Verano, Regreso a clases) y permite guardar temporadas personalizadas.
+- **Impresión:** en la app de escritorio (`.exe`) se imprime en silencio por la impresora elegida en Configuración con el motor nativo de Windows (`webContents.print`); las impresoras PDF/XPS/Fax abren el diálogo visible, y si la impresora no está disponible se usa la predeterminada de Windows. En el navegador se usa el diálogo de impresión. Un fallo de impresión nunca bloquea ni deshace la venta.
+- El ticket y el reporte muestran el IVA según el tipo configurado (16 %, 8 %, 0 % u otro).
 
 ## Datos y persistencia
 
 - La app usa una base de datos de producción local en el navegador con **IndexedDB** (`src/data/db.ts`, base `garpoz_production`, esquema v1). No incluye productos, ventas, compras, cortes ni movimientos de prueba: la primera vez arranca vacía y todo lo que registres se guarda automáticamente.
 - Se guardan productos, ventas, compras, cortes, actividad, personas, combos, proveedores, categorías, impresora, formatos de ticket y temporadas.
 - **Actualizaciones seguras:** las migraciones de esquema solo crean almacenes/índices faltantes y nunca borran datos. Para cambiar el esquema se sube `DB_VERSION`/`SCHEMA_VERSION` en `src/data/db.ts` y se agrega la migración correspondiente sin limpiar almacenes.
-- **Respaldo:** en Configuración → “Base de datos de producción y respaldo” puedes descargar un archivo `.json` con todos los datos y restaurarlo en el mismo u otro navegador/equipo. Restaurar reemplaza los datos actuales (y los de la base compartida si el dispositivo está conectado; la app lo advierte antes de confirmar).
+- **Respaldo:** en Configuración → “Base de datos de producción y respaldo” puedes descargar un archivo `.json` con todos los datos y restaurarlo en el mismo u otro navegador/equipo. Restaurar reemplaza los datos actuales (y los de la base compartida si el dispositivo está conectado; la app lo advierte antes de confirmar). Antes de restaurar se guarda automáticamente un respaldo de seguridad.
+- **Respaldos automáticos:** el `.exe` guarda una copia JSON de seguridad al día (y antes de operaciones importantes) en `%APPDATA%\garpoz-web\respaldos`, conservando las últimas 30. La app web guarda su respaldo interno en IndexedDB. Si la app se cierra a mitad de una venta, el borrador del carrito se recupera al volver a abrirla.
 - **Multidispositivo:** los datos viven en la copia local de cada dispositivo y, al conectar la base compartida de Supabase, se sincronizan automáticamente entre todos los equipos conectados al mismo espacio (ver sección anterior).
 - La fecha de trabajo se toma del día real del dispositivo (`src/data/clock.ts`). Los folios inician en `V-00001`, `COMP-00001` y `CORTE-00001`.
 

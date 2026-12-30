@@ -201,6 +201,9 @@ export function parseCloudPayload(raw: unknown): CloudPayload {
 export function normalizeCloudUrl(raw: string): string {
   let value = raw.trim()
   if (!value) return ''
+  // Rechaza esquemas explícitos distintos de http(s) (ftp://, file://, javascript:, etc.).
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !/^https?:\/\//i.test(value)) return ''
+  if (/^(javascript|data|file|blob):/i.test(value)) return ''
   if (!/^https?:\/\//i.test(value)) value = `https://${value}`
   try {
     const url = new URL(value)
@@ -693,7 +696,9 @@ export async function loadCloudState(): Promise<{ config: CloudConfig | null; ba
   ])
   // Dispositivo nuevo (sin configuración guardada): se conecta solo a la base compartida de GarPoz.
   // Si el usuario desconectó este dispositivo a propósito, se respeta su copia local.
-  const config = normalizeCloudConfig(rawConfig) ?? (rawOptOut === true ? null : defaultCloudConfig())
+  // El parámetro ?cloud=off permite abrir la app sin conexión automática (pruebas y uso local).
+  const cloudDisabledByQuery = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('cloud') === 'off'
+  const config = normalizeCloudConfig(rawConfig) ?? (rawOptOut === true || cloudDisabledByQuery ? null : defaultCloudConfig())
   let base: CloudPayload | null = null
   if (config && rawBase) {
     try { base = parseCloudPayload(rawBase) } catch { base = null }

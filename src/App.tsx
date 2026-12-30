@@ -1,12 +1,25 @@
 ﻿import { useEffect, useMemo, useRef, useState } from 'react'
-import { TODAY, isoDate } from './data/clock'
-import { buildBackup, DB_NAME, loadDatabase, parseBackup, restoreDatabase, saveCollection, saveMetaValue, SCHEMA_VERSION, type DatabaseSnapshot, type GarpozBackup } from './data/db'
+import { isoDate, todayIso } from './data/clock'
+import {
+  buildBackup, DB_NAME, loadDatabase, loadInternalAutoBackup, loadLocalPrinterDeviceName, parseBackup,
+  restoreDatabase, saveCollection, saveCollectionsAtomic, saveInternalAutoBackup, saveLocalPrinterDeviceName,
+  saveMetaValue, savePosDraft, SCHEMA_VERSION, type DatabaseSnapshot, type GarpozBackup, type PosDraft,
+} from './data/db'
 import {
   buildCloudLink, cloudPull, cloudPush, createCloudPayload, decodeCloudCode, defaultCloudConfig, emptyCloudPayload,
   encodeCloudCode, generateRoomId, generateRoomKey, loadCloudState, mergeCloudPayloads,
   normalizeCloudConfig, payloadHasUserData, payloadsEqual, saveCloudBase, saveCloudConfig,
   sameCloudConfig, CLOUD_SQL, type CloudConfig, type CloudPayload, type CloudPullResult,
 } from './data/cloud'
+import { getDesktopApi, type DesktopBackupFile, type DesktopPrinter } from './data/desktop'
+import {
+  AUTO_DEFAULT_PRINTER_NAME, DEFAULT_PRINTER, DEFAULT_TICKET_TEMPLATE, extractTicketTemplate, IVA_TYPES,
+  loadLegacyPrinterSettings, normalizePrinterSettings, paymentMethodLabel, printerSettingsKey,
+  renderTicketHtml, round2, sampleTicketData, TICKET_PRESETS, TICKET_VARS, ticketDataFromSale, withoutPrinterDevice,
+} from './lib/tickets'
+import { buildSaleTicketHtml, buildSampleTicketHtml, injectPrintBaseStyle, printOutcomeMessage, printTicketHtml, toEmbeddedDataUrl, type PrintOutcome } from './lib/printService'
+import { buildReportHtml, type ReportPrintData } from './lib/report'
+import { PRODUCT_UNITS, normalizeProductUnit } from './lib/units'
 import type { ActivityItem, CashCut, Combo, Person, PrinterSettings, Product, Purchase, Sale, SaleLine, Supplier, TicketTemplate } from './types'
 
 type NavKey = 'dashboard' | 'pos' | 'ventas' | 'productos' | 'compras' | 'proveedores' | 'combos' | 'por_pagar' | 'reportes' | 'caja' | 'configuracion'
@@ -58,7 +71,7 @@ const formatDateRange = (start: string, end: string) => {
 }
 const salePaidAmount = (sale: Sale) => sale.paidAmount ?? (sale.paid ? sale.total : 0)
 const salePending = (sale: Sale) => Math.max(0, Math.round((sale.total - salePaidAmount(sale)) * 100) / 100)
-const UNITS = ['pieza', 'kg', 'litro', 'paquete', 'caja']
+const UNITS: string[] = [...PRODUCT_UNITS]
 const storageErrorMessage = (error: unknown) => {
   if (error instanceof Error && error.message) return error.message
   if (error && typeof error === 'object' && 'message' in error) {
@@ -73,161 +86,25 @@ const TOAST_STYLES: Record<ToastKind, { icon: string; box: string }> = {
   warning: { icon: 'warning', box: 'bg-warning text-on-warning' },
   info: { icon: 'info', box: 'bg-info text-white' },
 }
-
-type TicketLineData = { name: string; quantity: number; price: number; total: number; discount?: number; isCombo?: boolean; regularPrice?: number; comboPrice?: number; comboItems?: { name: string; quantity: number }[] }
-type TicketData = { folio: string; date: string; time: string; cashier: string; customer: string; method: string; lines: TicketLineData[]; subtotal: number; discount: number; iva: number; total: number; received: number; change: number; articulos: number }
-
-// Clave del almacenamiento anterior: solo se usa para migrar la configuración de impresora.
-const LEGACY_PRINTER_KEY = 'garpoz.printer.v1'
-
-const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
-const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-const ticketMoney = (n: number) => n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' })
-
-function buildTicketHtml(theme: { accent: string; band: string; note?: string; footer: string[]; logoFilter?: string }): string {
-  const footerLines = theme.footer.map((line) => `    <div>${line}</div>`).join('\n')
-  const noteBlock = theme.note ? `\n  <div class="season-note">${theme.note}</div>` : ''
-  return `<!DOCTYPE html>
-<html lang="es">
-<head>
-  <meta charset="UTF-8">
-  <title>Ticket GARPOZ</title>
-  <style>
-    @page { margin: 0; }
-    body {
-      font-family: 'Courier New', Courier, monospace;
-      width: {{ancho}}mm;
-      margin: 0 auto;
-      padding: 5mm;
-      font-size: 12px;
-      color: #000;
-      background: #fff;
-      box-sizing: border-box;
-    }
-    .center { text-align: center; }
-    .logo { max-width: {{logoAncho}}px; height: auto; margin-bottom: 4px; filter: ${theme.logoFilter || 'grayscale(100%) contrast(200%)'}; }
-    .line { border-top: 1px dashed ${theme.accent}; margin: 6px 0; }
-    .double-line { border-top: 2px dashed ${theme.accent}; margin: 6px 0; }
-    .season-note { text-align: center; color: ${theme.accent}; background: ${theme.band}; font-weight: bold; font-size: 11px; padding: 2px 0; margin: 4px 0; border: 1px dashed ${theme.accent}; letter-spacing: 0.5px; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { padding: 2px 0; font-size: 11px; vertical-align: top; }
-    th { color: ${theme.accent}; }
-    .right { text-align: right; }
-    .bold { font-weight: bold; }
-    .flex { display: flex; justify-content: space-between; gap: 6px; }
-    .combo-tag { font-size: 9px; border: 1px solid ${theme.accent}; color: ${theme.accent}; padding: 0 3px; margin-left: 3px; vertical-align: middle; white-space: nowrap; }
-    .combo-detail { font-size: 9px; color: #000; padding-bottom: 3px !important; }
-    .total-row { color: ${theme.accent}; }
-  </style>
-</head>
-<body>
-
-  <div class="center">
-    <img src="{{logo}}" alt="{{negocio}}" class="logo">
-    <div class="bold">{{negocio}}</div>
-    <div>{{eslogan}}</div>
-    <div>{{direccion}}</div>
-    <div>{{telefono}}</div>
-  </div>${noteBlock}
-
-  <div class="line"></div>
-
-  <div class="bold">TICKET DE VENTA &nbsp;&nbsp;{{folio}}</div>
-  <div class="flex">
-    <span>FECHA: {{fecha}}</span>
-    <span>HORA: {{hora}}</span>
-  </div>
-  <div>MÉTODO DE PAGO: {{metodo}}</div>
-  <div class="flex">
-    <span>ATENDIÓ: {{cajero}}</span>
-    <span>CLIENTE: {{cliente}}</span>
-  </div>
-
-  <div class="double-line"></div>
-
-  <table>
-    <thead>
-      <tr>
-        <th style="text-align:left;">CANT</th>
-        <th style="text-align:left;">DESCRIPCIÓN</th>
-        <th class="right">P.UNIT</th>
-        <th class="right">IMPORTE</th>
-      </tr>
-    </thead>
-    <tbody>{{items}}</tbody>
-  </table>
-
-  <div class="line"></div>
-{{descuentoBloque}}
-  <div class="flex"><span>SUBTOTAL:</span><span>{{subtotal}}</span></div>
-  <div class="flex"><span>IVA ({{ivaPct}}%):</span><span>{{iva}}</span></div>
-  <div class="flex bold total-row"><span>TOTAL MXN:</span><span>{{total}}</span></div>
-
-  <div class="line"></div>
-
-  <div class="flex"><span>PAGÓ CON:</span><span>{{recibido}}</span></div>
-  <div class="flex"><span>CAMBIO:</span><span>{{cambio}}</span></div>
-
-  <div class="double-line"></div>
-
-  <div>Artículos: {{articulos}}</div>
-
-  <div class="line"></div>
-
-  <div class="center">
-${footerLines}
-  </div>
-
-</body>
-</html>`
+const errorMessage = (error: unknown, fallback: string) => {
+  if (error instanceof Error && error.message) return error.message
+  if (typeof error === 'string' && error) return error
+  return fallback
 }
-
-const TICKET_PRESETS: TicketTemplate[] = [
-  { id: 'clasico', name: 'Clásico GARPOZ', html: buildTicketHtml({ accent: '#000000', band: '#ffffff', footer: ['¡GRACIAS POR SU COMPRA!', '¡VUELVA PRONTO!'] }) },
-  { id: 'navidad', name: 'Navidad', html: buildTicketHtml({ accent: '#b91c1c', band: '#fef2f2', note: '★ ESPECIAL DE NAVIDAD ★', logoFilter: 'none', footer: ['¡FELIZ NAVIDAD!', '¡PRÓSPERO AÑO NUEVO!'] }) },
-  { id: 'dia-de-muertos', name: 'Día de Muertos', html: buildTicketHtml({ accent: '#6d28d9', band: '#f5f3ff', note: '✦ DÍA DE MUERTOS ✦', logoFilter: 'none', footer: ['¡FELIZ DÍA DE MUERTOS!', 'RECUERDA A QUIENES AMAS'] }) },
-  { id: 'verano', name: 'Verano', html: buildTicketHtml({ accent: '#0e7490', band: '#ecfeff', note: '☀ TEMPORADA DE VERANO ☀', logoFilter: 'none', footer: ['¡DISFRUTA EL VERANO!', '¡VUELVA PRONTO!'] }) },
-  { id: 'escolar', name: 'Regreso a clases', html: buildTicketHtml({ accent: '#1d4ed8', band: '#eff6ff', note: '✎ TEMPORADA ESCOLAR ✎', logoFilter: 'none', footer: ['¡FELIZ REGRESO A CLASES!', '¡ÉXITO EN ESTE CICLO!'] }) },
+const formatClock = (value: string | null | undefined) => {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  return date.toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+}
+const makeId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+type MixedPay = { method: 'efectivo' | 'tarjeta' | 'transferencia'; amount: number; reference: string }
+const defaultMixedPays = (): MixedPay[] => [
+  { method: 'efectivo', amount: 0, reference: '' },
+  { method: 'tarjeta', amount: 0, reference: '' },
 ]
-
-const DEFAULT_TICKET_TEMPLATE = TICKET_PRESETS[0].html
-const DEFAULT_PRINTER: PrinterSettings = {
-  name: 'POS-58 (Windows)', width: '58', copies: 1, autoPrint: true, template: DEFAULT_TICKET_TEMPLATE,
-  logo: LOGO_PATH, businessName: 'GARPOZ', slogan: 'Abarrotes y Artículos para el Hogar',
-  address: 'Av. Principal #214, Col. Centro, C.P. 91000', phone: 'Tel: 228 123 4567', ivaRate: 16, season: 'clasico',
-}
-const TICKET_VARS = ['{{logo}}', '{{negocio}}', '{{eslogan}}', '{{direccion}}', '{{telefono}}', '{{folio}}', '{{fecha}}', '{{hora}}', '{{cajero}}', '{{cliente}}', '{{metodo}}', '{{items}}', '{{descuentoBloque}}', '{{descuento}}', '{{subtotal}}', '{{ivaPct}}', '{{iva}}', '{{total}}', '{{recibido}}', '{{cambio}}', '{{articulos}}', '{{ancho}}', '{{logoAncho}}']
-
-function loadLegacyStored<T>(key: string): T | null {
-  try {
-    const raw = window.localStorage.getItem(key)
-    if (!raw) return null
-    return (JSON.parse(raw) as T) ?? null
-  } catch { return null }
-}
-function normalizePrinterSettings(raw: Partial<PrinterSettings> | null | undefined): PrinterSettings {
-  const data = raw && typeof raw === 'object' ? raw : {}
-  const storedTemplate = typeof data.template === 'string' && /<[a-z][\s\S]*>/i.test(data.template) ? data.template : DEFAULT_TICKET_TEMPLATE
-  const storedRate = Number(data.ivaRate)
-  const storedLogo = typeof data.logo === 'string' && data.logo && data.logo !== '/garpoz-logo.png' ? data.logo : DEFAULT_PRINTER.logo
-  return {
-    name: typeof data.name === 'string' ? data.name : DEFAULT_PRINTER.name,
-    width: data.width === '80' ? '80' : '58',
-    copies: Number.isFinite(Number(data.copies)) ? Math.min(5, Math.max(1, Math.round(Number(data.copies)))) : DEFAULT_PRINTER.copies,
-    autoPrint: typeof data.autoPrint === 'boolean' ? data.autoPrint : DEFAULT_PRINTER.autoPrint,
-    template: storedTemplate,
-    logo: storedLogo,
-    businessName: typeof data.businessName === 'string' ? data.businessName : DEFAULT_PRINTER.businessName,
-    slogan: typeof data.slogan === 'string' ? data.slogan : DEFAULT_PRINTER.slogan,
-    address: typeof data.address === 'string' ? data.address : DEFAULT_PRINTER.address,
-    phone: typeof data.phone === 'string' ? data.phone : DEFAULT_PRINTER.phone,
-    ivaRate: Number.isFinite(storedRate) ? Math.max(0, Math.min(100, storedRate)) : DEFAULT_PRINTER.ivaRate,
-    season: typeof data.season === 'string' && data.season ? data.season : DEFAULT_PRINTER.season,
-  }
-}
-function loadLegacyPrinterSettings(): PrinterSettings {
-  return normalizePrinterSettings(loadLegacyStored<Partial<PrinterSettings>>(LEGACY_PRINTER_KEY))
-}
+const isMixedMethod = (value: string): value is MixedPay['method'] =>
+  value === 'efectivo' || value === 'tarjeta' || value === 'transferencia'
 
 function nextFolio(prefix: string, folios: string[]): string {
   let max = 0
@@ -242,168 +119,6 @@ function nextFolio(prefix: string, folios: string[]): string {
 const byIdDesc = (a?: string, b?: string) => (b || '').localeCompare(a || '')
 const byDateTimeDesc = <T extends { id?: string; date: string; time?: string }>(a: T, b: T) =>
   `${b.date} ${b.time || ''}`.localeCompare(`${a.date} ${a.time || ''}`) || byIdDesc(a.id, b.id)
-
-function paymentMethodLabel(method: string, customerName?: string): string {
-  if (method === 'por_pagar') return `Por pagar${customerName ? ` (${customerName})` : ''}`
-  if (method === 'transferencia') return 'Transferencia'
-  if (method === 'mixto') return 'Mixto'
-  return method.charAt(0).toUpperCase() + method.slice(1)
-}
-
-function formatTicketFolio(folio: string): string {
-  const digits = folio.replace(/^[A-Za-z]+-?/, '')
-  return `#${digits || folio}`
-}
-function formatTicketDate(date: string): string {
-  const parts = date.split('-')
-  return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : date
-}
-function formatTicketTime(time: string): string {
-  const m = /^(\d{1,2}):(\d{2})/.exec(time)
-  if (!m) return time
-  const h24 = Number(m[1])
-  const suffix = h24 >= 12 ? 'PM' : 'AM'
-  const h12 = h24 % 12 || 12
-  return `${String(h12).padStart(2, '0')}:${m[2]} ${suffix}`
-}
-function computeIvaBreakdown(total: number, ivaRate: number) {
-  const rate = Math.max(0, Math.min(100, Number.isFinite(ivaRate) ? ivaRate : 16))
-  const subtotal = rate > 0 ? round2(total / (1 + rate / 100)) : round2(total)
-  return { subtotal, iva: round2(total - subtotal), rate }
-}
-
-function ticketDataFromSale(sale: Sale, ivaRate = 16): TicketData {
-  const rawLines: SaleLine[] = sale.lines && sale.lines.length > 0
-    ? sale.lines
-    : [{ productId: '', name: `Artículos (${sale.items})`, barcode: '', quantity: 1, price: sale.total, discount: 0, total: sale.total }]
-  const lines: TicketLineData[] = rawLines.map((l) => {
-    if (l.isCombo) {
-      const regular = l.regularPrice ?? l.price
-      const comboPrice = round2(Math.max(0, l.price - l.discount))
-      return { name: l.name, quantity: l.quantity, price: comboPrice, total: l.total, discount: l.discount, isCombo: true, regularPrice: regular, comboPrice, comboItems: (l.comboItems || []).map((i) => ({ name: i.name, quantity: i.quantity })) }
-    }
-    return { name: l.name, quantity: l.quantity, price: round2(Math.max(0, l.price - l.discount)), total: l.total }
-  })
-  const { subtotal, iva } = computeIvaBreakdown(sale.total, ivaRate)
-  const discount = round2(rawLines.reduce((sum, l) => sum + l.discount * l.quantity, 0))
-  const cashPaid = sale.payments.filter((p) => p.method === 'efectivo').reduce((sum, p) => sum + p.amount, 0)
-  return {
-    folio: sale.folio, date: sale.date, time: sale.time, cashier: sale.cashier,
-    customer: sale.customerName || 'Público general',
-    method: paymentMethodLabel(sale.paymentMethod, sale.customerName),
-    lines, subtotal, discount, iva, total: sale.total,
-    received: cashPaid > 0 ? cashPaid : sale.total,
-    change: cashPaid > 0 ? round2(Math.max(0, cashPaid - sale.total)) : 0,
-    articulos: sale.items,
-  }
-}
-
-function sampleTicketData(ivaRate: number): TicketData {
-  const lines: TicketLineData[] = [
-    { name: 'Coca-Cola 600 ml', quantity: 2, price: 18, total: 36 },
-    { name: 'Combo Coca + Sabritas', quantity: 1, price: 34, total: 34, discount: 4, isCombo: true, regularPrice: 38, comboPrice: 34, comboItems: [{ name: 'Coca-Cola 600 ml', quantity: 1 }, { name: 'Sabritas originales 45 g', quantity: 1 }] },
-    { name: 'Pan blanco Bimbo grande', quantity: 1, price: 52, total: 52 },
-  ]
-  const total = 122
-  const { subtotal, iva } = computeIvaBreakdown(total, ivaRate)
-  return { folio: 'V-00001', date: TODAY, time: '16:42', cashier: 'Admin', customer: 'Público general', method: 'Efectivo', lines, subtotal, discount: 4, iva, total, received: 150, change: 28, articulos: 5 }
-}
-
-function renderTicketHtml(template: string, data: TicketData, settings: Pick<PrinterSettings, 'width' | 'logo' | 'businessName' | 'slogan' | 'address' | 'phone' | 'ivaRate'>): string {
-  const width = settings.width === '80' ? '80' : '58'
-  const itemRows: string[] = []
-  for (const l of data.lines) {
-    const desc = l.isCombo ? `${escapeHtml(l.name)} <span class="combo-tag">COMBO</span>` : escapeHtml(l.name)
-    itemRows.push(`<tr><td>${l.quantity}</td><td>${desc}</td><td class="right">${ticketMoney(l.price)}</td><td class="right">${ticketMoney(l.total)}</td></tr>`)
-    if (l.isCombo) {
-      const regular = l.regularPrice ?? l.price
-      const comboPrice = l.comboPrice ?? l.price
-      const saving = round2(Math.max(0, (regular - comboPrice) * l.quantity))
-      const includes = l.comboItems && l.comboItems.length > 0 ? `<br>Incluye: ${l.comboItems.map((i) => `${i.quantity}× ${escapeHtml(i.name)}`).join(' + ')}` : ''
-      itemRows.push(`<tr><td></td><td colspan="3" class="combo-detail">Precio normal ${ticketMoney(regular)} c/u · Precio combo ${ticketMoney(comboPrice)} c/u · Descuento -${ticketMoney(saving)}${includes}</td></tr>`)
-    }
-  }
-  if (itemRows.length === 0) itemRows.push('<tr><td colspan="4">(Sin artículos)</td></tr>')
-  const { rate } = computeIvaBreakdown(data.total, settings.ivaRate)
-  const ivaPct = Number.isInteger(rate) ? String(rate) : String(round2(rate))
-  const descuentoBloque = data.discount > 0 ? `  <div class="flex"><span>DESCUENTO:</span><span>-${ticketMoney(data.discount)}</span></div>` : ''
-  const map: Record<string, string> = {
-    logo: settings.logo || LOGO_PATH,
-    logoancho: width === '80' ? '140' : '110',
-    negocio: escapeHtml(settings.businessName || ''),
-    eslogan: escapeHtml(settings.slogan || ''),
-    direccion: escapeHtml(settings.address || ''),
-    telefono: escapeHtml(settings.phone || ''),
-    folio: formatTicketFolio(data.folio),
-    fecha: formatTicketDate(data.date),
-    hora: formatTicketTime(data.time),
-    cajero: escapeHtml(data.cashier),
-    cliente: escapeHtml(data.customer),
-    metodo: escapeHtml(data.method),
-    items: itemRows.join(''),
-    descuentobloque: descuentoBloque,
-    descuento: ticketMoney(data.discount),
-    subtotal: ticketMoney(data.subtotal),
-    ivapct: ivaPct,
-    iva: ticketMoney(data.iva),
-    total: ticketMoney(data.total),
-    recibido: ticketMoney(data.received),
-    cambio: ticketMoney(data.change),
-    articulos: String(data.articulos),
-    ancho: width,
-  }
-  return template.replace(/\{\{\s*(\w+)\s*\}\}|\{(\w+)\}/g, (match, a?: string, b?: string) => {
-    const key = String(a || b || '').toLowerCase()
-    return key in map ? map[key] : match
-  })
-}
-
-function extractTicketTemplate(input: string): string {
-  const raw = input.replace(/^\uFEFF/, '').trim()
-  if (!raw) return ''
-  if (!/<[a-z][\s\S]*>/i.test(raw)) {
-    const escaped = escapeHtml(raw).replace(/\{(\w+)\}/g, (_, key: string) => `{{${key}}}`)
-    return `<!DOCTYPE html>\n<html lang="es">\n<head>\n<meta charset="UTF-8">\n<title>Ticket GARPOZ</title>\n<style>\n@page { margin: 0; }\nbody { font-family: 'Courier New', Courier, monospace; width: {{ancho}}mm; margin: 0 auto; padding: 5mm; font-size: 12px; color: #000; background: #fff; box-sizing: border-box; }\npre { white-space: pre-wrap; word-break: break-word; margin: 0; font-family: inherit; font-size: 12px; }\n</style>\n</head>\n<body>\n<pre>${escaped}</pre>\n</body>\n</html>`
-  }
-  let html = raw
-  if (/\{\{\s*\w+\s*\}\}/.test(html)) return html
-  html = html.replace(/(width\s*:\s*)\d+(?:\.\d+)?mm/gi, '$1{{ancho}}mm')
-  html = html.replace(/<img\b[^>]*>/gi, (tag) => /\bsrc\s*=/i.test(tag) ? tag.replace(/\bsrc\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, 'src="{{logo}}"') : tag.replace(/<img\b/i, '<img src="{{logo}}"'))
-  html = html.replace(/Abarrotes y Art[ií]culos para el Hogar/gi, '{{eslogan}}')
-  html = html.replace(/Miscel[aá]nea y Abarrotes/gi, '{{eslogan}}')
-  html = html.replace(/Av\.?\s*Principal\s*#?\s*214,?\s*Col\.?\s*Centro,?\s*(?:C\.?\s*P\.?\s*)?91000/gi, '{{direccion}}')
-  html = html.replace(/Tel(?:[ée]fono)?\.?\s*:?\s*228\s*123\s*4567/gi, '{{telefono}}')
-  html = html.replace(/(TICKET DE VENTA(?:&nbsp;|\s)*)(?:#|N[°ºo]\.?\s*)?\d{3,8}/gi, '$1{{folio}}')
-  if (!/\{\{\s*folio\s*\}\}/.test(html)) html = html.replace(/#\d{4,6}\b/g, '{{folio}}')
-  html = html.replace(/\b\d{1,2}\/\d{1,2}\/\d{4}\b/g, '{{fecha}}')
-  html = html.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:a\.?\s?m\.?|p\.?\s?m\.?|AM|PM)?\b/gi, '{{hora}}')
-  html = html.replace(/(M[ÉE]TODO DE PAGO:?\s*)(?:EFECTIVO|TARJETA(?:\s+DE\s+CR[ÉE]DITO)?|TRANSFERENCIA|MIXTO|POR PAGAR)/gi, '$1{{metodo}}')
-  if (!/\{\{\s*metodo\s*\}\}/.test(html)) html = html.replace(/>\s*(EFECTIVO|TARJETA|TRANSFERENCIA|MIXTO)\s*</gi, '>{{metodo}}<')
-  html = html.replace(/IVA\s*\(\s*\d+(?:\.\d+)?\s*%\s*\)/gi, 'IVA ({{ivaPct}}%)')
-  if (/<table\b/i.test(html)) {
-    if (/<tbody\b/i.test(html)) html = html.replace(/(<tbody\b[^>]*>)[\s\S]*?(<\/tbody>)/i, '$1{{items}}$2')
-    else if (/<\/thead>/i.test(html)) html = html.replace(/(<\/thead>)[\s\S]*?(<\/table>)/i, '$1\n<tbody>{{items}}</tbody>\n$2')
-    else html = html.replace(/(<table\b[^>]*>)[\s\S]*?(<\/table>)/i, '$1\n<tbody>{{items}}</tbody>\n$2')
-  }
-  const amount = (label: string, token: string) => {
-    const re = new RegExp(`(?<![{A-Za-zÀ-ÿ])(${label}[^<]*<\\/(?:span|td|th|div)>\\s*<(?:span|td|th|div)[^>]*>)[^<]*(<\\/(?:span|td|th|div)>)`, 'i')
-    html = html.replace(re, `$1{{${token}}}$2`)
-  }
-  amount('SUBTOTAL', 'subtotal')
-  amount('IVA(?:\\s*\\([^)]*\\))?', 'iva')
-  amount('TOTAL(?:\\s*MXN)?', 'total')
-  amount('PAG[ÓO]\\s*CON', 'recibido')
-  amount('CAMBIO', 'cambio')
-  html = html.replace(/(Art[ií]culos:\s*)\d+/gi, '$1{{articulos}}')
-  if (!/\{\{\s*descuentoBloque\s*\}\}/.test(html)) {
-    const idx = html.search(/SUBTOTAL/i)
-    if (idx >= 0) {
-      const at = Math.max(html.lastIndexOf('\n', idx), html.lastIndexOf('<div', idx), html.lastIndexOf('<tr', idx))
-      if (at >= 0) html = html.slice(0, at) + '{{descuentoBloque}}\n' + html.slice(at)
-    }
-  }
-  return html
-}
 
 function comboProductsOf(combo: Combo, productList: Product[]): Product[] {
   return combo.products.map((name) => productList.find((p) => p.name === name)).filter((p): p is Product => Boolean(p))
@@ -476,8 +191,12 @@ function recommendComboProducts(salesList: Sale[], productList: Product[]): Prod
   return pick.slice(0, 3)
 }
 const emptyComboForm = { id: null as string | null, name: '', description: '', season: 'General', status: 'activo' as 'activo' | 'inactivo', price: '', productIds: [] as string[] }
+const emptyProductForm = () => ({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', stock: '', minStock: '', unit: 'pieza', purchaseDate: '', expiryDate: '' })
+const emptyPurchaseNewProduct = () => ({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', minStock: '', unit: 'pieza' })
 
 export default function App() {
+  // Fecha local reactiva: si la app queda abierta pasada la medianoche, las ventas y cortes usan el día nuevo.
+  const [TODAY, setTODAY] = useState(todayIso)
   const [active, setActive] = useState<NavKey>('dashboard')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [products, setProducts] = useState<Product[]>([])
@@ -519,6 +238,13 @@ export default function App() {
   const [editingSupplierId, setEditingSupplierId] = useState<string | null>(null)
   const [printer, setPrinter] = useState<PrinterSettings>(DEFAULT_PRINTER)
   const [printerDraft, setPrinterDraft] = useState<PrinterSettings>(DEFAULT_PRINTER)
+  const [ivaCustomMode, setIvaCustomMode] = useState(false)
+  // Preferencia local del equipo (no se sincroniza con otros dispositivos).
+  const [printerDeviceName, setPrinterDeviceName] = useState('')
+  const [printers, setPrinters] = useState<DesktopPrinter[]>([])
+  const [printersBusy, setPrintersBusy] = useState(false)
+  const [printersError, setPrintersError] = useState('')
+  const [printingBusy, setPrintingBusy] = useState(false)
   const templateRef = useRef<HTMLTextAreaElement>(null)
   const [ticketPreview, setTicketPreview] = useState<Sale | null>(null)
   const [customTemplates, setCustomTemplates] = useState<TicketTemplate[]>([])
@@ -527,30 +253,66 @@ export default function App() {
   const [previewMeasured, setPreviewMeasured] = useState<{ width: string; height: number }>({ width: '', height: 0 })
   const previewIframeRef = useRef<HTMLIFrameElement>(null)
 
+  // Respaldo automático (carpeta local en la app de Windows o respaldo interno en el navegador)
+  const [lastAutoBackupAt, setLastAutoBackupAt] = useState<string | null>(null)
+  const [autoBackupFolder, setAutoBackupFolder] = useState('')
+  const [autoBackupCount, setAutoBackupCount] = useState(0)
+  const [autoBackupFiles, setAutoBackupFiles] = useState<DesktopBackupFile[]>([])
+  const [autoBackupError, setAutoBackupError] = useState('')
+  const [autoBackupBusy, setAutoBackupBusy] = useState(false)
+  const [internalAutoBackupAvailable, setInternalAutoBackupAvailable] = useState(false)
+  const [selectedAutoBackup, setSelectedAutoBackup] = useState('')
+  const autoBackupTimerRef = useRef<number | null>(null)
+  const autoBackupDirtyRef = useRef(false)
+  const autoBackupRunningRef = useRef(false)
+  const autoBackupAgainRef = useRef(false)
+  const autoBackupWaitersRef = useRef<((ok: boolean) => void)[]>([])
+  const printerDeviceNameRef = useRef('')
+  const printerRef = useRef(printer)
+  const printerDraftRef = useRef(printerDraft)
+  const printBusyCountRef = useRef(0)
+  const forceCloudOverwriteRef = useRef<{ config: CloudConfig; base: CloudPayload } | null>(null)
+  const desktopApi = getDesktopApi()
+
   // POS / Registro
   const [cart, setCart] = useState<CartLine[]>([])
   const [scan, setScan] = useState('')
   const [payMethod, setPayMethod] = useState<PayMethod>('efectivo')
   const [cashReceived, setCashReceived] = useState('')
   const [payRef, setPayRef] = useState('')
-  const [mixedPays, setMixedPays] = useState([{ method: 'efectivo' as 'efectivo'|'tarjeta'|'transferencia'|'por_pagar', amount: 0, reference: '' }, { method: 'tarjeta' as 'efectivo'|'tarjeta'|'transferencia'|'por_pagar', amount: 0, reference: '' }])
+  const [mixedPays, setMixedPays] = useState<MixedPay[]>(defaultMixedPays)
   const [toasts, setToasts] = useState<Toast[]>([])
   const toastSeq = useRef(0)
   const [selectedPersonId, setSelectedPersonId] = useState('')
   const [newPersonName, setNewPersonName] = useState('')
+  const [draftRecoveredAt, setDraftRecoveredAt] = useState<string | null>(null)
+  const [pendingDraft, setPendingDraft] = useState<PosDraft | null>(null)
+  const [draftChecked, setDraftChecked] = useState(false)
+  const draftSaveTimerRef = useRef<number | null>(null)
+  const [finalizingSale, setFinalizingSale] = useState(false)
+  const [selectedCartIndex, setSelectedCartIndex] = useState<number | null>(null)
   const scanInputRef = useRef<HTMLInputElement>(null)
   const cashInputRef = useRef<HTMLInputElement>(null)
   const scanBuffer = useRef('')
   const scanTimer = useRef<number | null>(null)
   const addByScanRef = useRef<(v: string) => void>(() => {})
   const finalizeSaleRef = useRef<(printTicket: boolean) => void>(() => {})
-  const [selectedCartIndex, setSelectedCartIndex] = useState<number | null>(null)
+  const saleCommitRef = useRef(false)
+  const saleCommitWaitersRef = useRef<(() => void)[]>([])
+  const restoreLockRef = useRef(false)
+  const cloudEpochRef = useRef(0)
 
-  const [productForm, setProductForm] = useState({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', stock: '', minStock: '', unit: 'pieza', purchaseDate: '', expiryDate: '' })
+  const [productForm, setProductForm] = useState(emptyProductForm)
+  const [editingProductId, setEditingProductId] = useState<string | null>(null)
+  const [actionProductId, setActionProductId] = useState<string | null>(null)
+  const [quickPrice, setQuickPrice] = useState('')
+  const [quickCost, setQuickCost] = useState('')
+  const [purchaseToDeleteId, setPurchaseToDeleteId] = useState<string | null>(null)
+  const [cutToDeleteId, setCutToDeleteId] = useState<string | null>(null)
   const [purchaseForm, setPurchaseForm] = useState({ supplier: '', date: TODAY, status: 'recibida' as 'recibida' | 'borrador', lines: [{ productId: '', lookup: '', quantity: 1, unitCost: 0 }] as { productId: string; lookup: string; quantity: number; unitCost: number }[] })
   const [showPurchaseForm, setShowPurchaseForm] = useState(false)
   const [purchaseNewProductOpen, setPurchaseNewProductOpen] = useState(false)
-  const [purchaseNewProduct, setPurchaseNewProduct] = useState({ name: '', barcode: '', category: '', supplier: '', salePrice: '', cost: '', minStock: '', unit: 'pieza' })
+  const [purchaseNewProduct, setPurchaseNewProduct] = useState(emptyPurchaseNewProduct)
 
   // Ventas module
   const [salesQuery, setSalesQuery] = useState('')
@@ -603,6 +365,27 @@ export default function App() {
   const cloudActionLockRef = useRef(false)
   hydratedRef.current = hydrated
   stateRef.current = { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates }
+  printerRef.current = printer
+  printerDraftRef.current = printerDraft
+
+  // Marcas conocidas: se forman con las marcas de los productos registrados y crecen solas.
+  const brandOptions = useMemo(() => {
+    const unique = new Map<string, string>()
+    for (const p of products) {
+      const brand = (p.brand || '').trim()
+      if (brand) {
+        const key = brand.toLowerCase()
+        if (!unique.has(key)) unique.set(key, brand)
+      }
+    }
+    return [...unique.values()].sort((a, b) => a.localeCompare(b, 'es'))
+  }, [products])
+
+  function findProductByBarcode(raw: string, excludeId?: string | null): Product | null {
+    const code = raw.trim().toLowerCase()
+    if (!code) return null
+    return products.find((p) => p.id !== excludeId && p.barcode.trim().toLowerCase() === code) || null
+  }
 
   const inRange = (date: string) => {
     if (filter === 'hoy') return date === TODAY
@@ -644,6 +427,19 @@ export default function App() {
   const filteredActivity = activity.filter((a) => inRange(a.date)).sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time))
   const cutExistsToday = cuts.some((c) => c.date === TODAY)
 
+  // Avisos inmediatos de duplicados mientras se captura o escanea un producto.
+  const duplicateFormBarcode = showProductForm && productForm.barcode.trim()
+    ? findProductByBarcode(productForm.barcode, editingProductId)
+    : null
+  const duplicateFormName = showProductForm && productForm.name.trim()
+    ? products.find((p) => p.id !== editingProductId && p.name.trim().toLowerCase() === productForm.name.trim().toLowerCase()) || null
+    : null
+  const duplicatePurchaseBarcode = purchaseNewProduct.barcode.trim()
+    ? findProductByBarcode(purchaseNewProduct.barcode)
+    : null
+  const purchaseToDelete = purchaseToDeleteId ? purchases.find((pu) => pu.id === purchaseToDeleteId) || null : null
+  const cutToDelete = cutToDeleteId ? cuts.find((c) => c.id === cutToDeleteId) || null : null
+
   const cartSubtotal = cart.reduce((s, l) => s + l.price * l.quantity, 0)
   const cartDiscount = cart.reduce((s, l) => s + l.discount * l.quantity, 0)
   const cartTotal = Math.max(0, cartSubtotal - cartDiscount)
@@ -665,6 +461,329 @@ export default function App() {
 
   function dismissToast(id: number) {
     setToasts((prev) => prev.filter((t) => t.id !== id))
+  }
+
+  /* ------------------------------ Impresión de tickets ------------------------------ */
+
+  function effectivePrinter(settings: PrinterSettings = stateRef.current.printer, deviceName = printerDeviceNameRef.current): PrinterSettings {
+    const clean = withoutPrinterDevice(normalizePrinterSettings(settings))
+    return deviceName ? { ...clean, deviceName } : clean
+  }
+
+  async function refreshPrinters(showResult = false) {
+    if (!desktopApi) { setPrinters([]); return }
+    setPrintersBusy(true)
+    setPrintersError('')
+    try {
+      const result = await desktopApi.getPrinters()
+      if (!result.ok) throw new Error(result.error || 'No se pudo consultar la lista de impresoras.')
+      const list = Array.isArray(result.printers) ? result.printers : []
+      setPrinters(list)
+      if (showResult) notify('info', list.length > 0 ? `Se encontraron ${list.length} impresora(s) instalada(s) en Windows.` : 'Windows no reportó impresoras instaladas.')
+    } catch (error) {
+      const message = errorMessage(error, 'No se pudo consultar la lista de impresoras.')
+      setPrintersError(message)
+      if (showResult) notify('error', message)
+    } finally {
+      setPrintersBusy(false)
+    }
+  }
+
+  async function printSaleTicket(sale: Sale, opts: { reprint?: boolean; forceDialog?: boolean } = {}, printerOverride?: PrinterSettings): Promise<PrintOutcome> {
+    if (printBusyCountRef.current >= 2) {
+      notify('warning', 'Ya hay dos impresiones en curso. Espera un momento antes de reimprimir.')
+      return { ok: false, via: 'failed', code: 'PRINT_BUSY', error: 'Hay impresiones en curso.' }
+    }
+    printBusyCountRef.current += 1
+    setPrintingBusy(true)
+    try {
+      const config = printerOverride || effectivePrinter()
+      const html = await buildSaleTicketHtml(sale, config)
+      const outcome = await printTicketHtml(html, config, { forceDialog: opts.forceDialog })
+      const message = printOutcomeMessage(outcome, config, sale.folio)
+      notify(message.kind, message.text, message.kind === 'error' ? 7500 : 5000)
+      if (opts.reprint && outcome.ok) {
+        pushActivity({ id: makeId('ac'), date: todayIso(), time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: reimpresión', ref: sale.folio, amount: sale.total, text: `Ticket ${sale.folio} reenviado a impresión` })
+      }
+      return outcome
+    } catch (error) {
+      const detail = errorMessage(error, 'No se pudo preparar el ticket.')
+      notify('error', `No se pudo imprimir el ticket ${sale.folio}: ${detail}. La venta quedó guardada; puedes reimprimirlo desde Ventas.`, 7500)
+      return { ok: false, via: 'failed', code: 'PRINT_EXCEPTION', error: detail }
+    } finally {
+      printBusyCountRef.current = Math.max(0, printBusyCountRef.current - 1)
+      if (printBusyCountRef.current === 0) setPrintingBusy(false)
+    }
+  }
+
+  async function printTestTicket(): Promise<void> {
+    if (printBusyCountRef.current >= 2) { notify('warning', 'Ya hay dos impresiones en curso. Espera un momento.'); return }
+    printBusyCountRef.current += 1
+    setPrintingBusy(true)
+    try {
+      const base = withoutPrinterDevice(normalizePrinterSettings(printerDraft))
+      const device = desktopApi ? (printerDraft.deviceName || '') : ''
+      const config: PrinterSettings = device ? { ...base, deviceName: device } : base
+      const html = await buildSampleTicketHtml(config)
+      const outcome = await printTicketHtml(html, config)
+      const message = printOutcomeMessage(outcome, config, 'PRUEBA')
+      notify(message.kind, message.text, message.kind === 'error' ? 7500 : 5000)
+    } catch (error) {
+      notify('error', `No se pudo imprimir la prueba: ${errorMessage(error, 'error desconocido')}`, 7000)
+    } finally {
+      printBusyCountRef.current = Math.max(0, printBusyCountRef.current - 1)
+      if (printBusyCountRef.current === 0) setPrintingBusy(false)
+    }
+  }
+
+  async function printSalesReport(data: ReportPrintData): Promise<void> {
+    if (printBusyCountRef.current >= 2) {
+      notify('warning', 'Ya hay dos impresiones en curso. Espera un momento antes de imprimir el reporte.')
+      return
+    }
+    printBusyCountRef.current += 1
+    setPrintingBusy(true)
+    try {
+      const config = effectivePrinter()
+      const logo = data.logo ? await toEmbeddedDataUrl(data.logo) : ''
+      const html = injectPrintBaseStyle(buildReportHtml({ ...data, logo }))
+      const outcome = await printTicketHtml(html, config)
+      const copies = Math.min(5, Math.max(1, Math.round(Number(config.copies) || 1)))
+      if (outcome.ok) {
+        if (outcome.via === 'desktop-printer') {
+          const used = outcome.usedPrinter || config.name || 'impresora configurada'
+          if (outcome.usedFallback) notify('warning', `La impresora configurada no está disponible. Reporte impreso en "${used}" (${copies} copia(s)).`, 5500)
+          else notify('success', `Reporte de ventas enviado a "${used}" (${copies} copia(s)).`, 5000)
+        } else if (outcome.via === 'desktop-dialog') {
+          notify('info', `Reporte de ventas: se abrió el diálogo de impresión${outcome.usedPrinter ? ` (${outcome.usedPrinter})` : ''}.`, 5000)
+        } else {
+          notify('info', 'Reporte de ventas: elige la impresora en el diálogo de impresión del navegador.', 5000)
+        }
+      } else if (outcome.code === 'DIALOG_CANCELLED') {
+        notify('info', 'Impresión del reporte cancelada.')
+      } else if (outcome.code === 'NO_PRINTERS') {
+        notify('error', 'No se pudo imprimir el reporte: no hay impresoras instaladas en Windows. Configura una impresora en Configuración.', 7500)
+      } else {
+        notify('error', `No se pudo imprimir el reporte: ${outcome.error || 'error desconocido'}.`, 7000)
+      }
+    } catch (error) {
+      notify('error', `No se pudo imprimir el reporte: ${errorMessage(error, 'error desconocido')}.`, 7000)
+    } finally {
+      printBusyCountRef.current = Math.max(0, printBusyCountRef.current - 1)
+      if (printBusyCountRef.current === 0) setPrintingBusy(false)
+    }
+  }
+
+  /* ------------------------------ Respaldo automático ------------------------------ */
+
+  function buildCurrentBackup(): GarpozBackup {
+    const s = stateRef.current
+    return buildBackup(
+      {
+        products: s.products,
+        sales: s.sales,
+        purchases: s.purchases,
+        cuts: s.cuts,
+        activity: s.activity,
+        persons: s.persons,
+        combos: s.combos,
+        suppliers: s.suppliers,
+        categories: s.categories,
+      },
+      { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates },
+    )
+  }
+
+  async function refreshAutoBackupInfo() {
+    if (desktopApi) {
+      try {
+        const info = await desktopApi.getBackupInfo()
+        if (!info.ok) throw new Error(info.error || 'No se pudo consultar la carpeta de respaldos.')
+        setAutoBackupFolder(info.folder || '')
+        setAutoBackupCount(info.count ?? 0)
+        const files = Array.isArray(info.files) ? info.files : []
+        setAutoBackupFiles(files)
+        setSelectedAutoBackup((prev) => (prev && files.some((f) => f.name === prev) ? prev : files[0]?.name || ''))
+        if (info.lastBackupAt) setLastAutoBackupAt(info.lastBackupAt)
+        setAutoBackupError('')
+      } catch (error) {
+        setAutoBackupError(errorMessage(error, 'No se pudo consultar la carpeta de respaldos.'))
+      }
+      return
+    }
+    try {
+      const internal = await loadInternalAutoBackup()
+      setInternalAutoBackupAvailable(Boolean(internal.backup))
+      if (internal.savedAt) setLastAutoBackupAt(internal.savedAt)
+      setAutoBackupCount(internal.backup ? 1 : 0)
+      setAutoBackupError('')
+    } catch (error) {
+      setAutoBackupError(errorMessage(error, 'No se pudo consultar el respaldo interno.'))
+    }
+  }
+
+  function scheduleAutoBackup(delay = 700) {
+    if (autoBackupTimerRef.current != null) return
+    autoBackupTimerRef.current = window.setTimeout(() => {
+      autoBackupTimerRef.current = null
+      if (!autoBackupDirtyRef.current) return
+      void runAutoBackup(false)
+    }, delay)
+  }
+
+  async function runAutoBackup(fromUser: boolean): Promise<boolean> {
+    if (!hydratedRef.current) return false
+    if (autoBackupRunningRef.current) {
+      autoBackupAgainRef.current = true
+      if (fromUser) notify('info', 'Ya hay un respaldo en curso. Se guardará en cuanto termine.')
+      // El respaldo en curso ya capturó el estado actual; se espera a que termine.
+      return new Promise<boolean>((resolve) => { autoBackupWaitersRef.current.push(resolve) })
+    }
+    autoBackupRunningRef.current = true
+    autoBackupDirtyRef.current = false
+    if (fromUser) setAutoBackupBusy(true)
+    let ok = false
+    try {
+      const backup = buildCurrentBackup()
+      if (desktopApi) {
+        const result = await desktopApi.saveAutoBackup(JSON.stringify(backup))
+        if (!result.ok) throw new Error(result.error || 'No se pudo guardar el respaldo automático.')
+        setLastAutoBackupAt(result.savedAt || backup.exportedAt)
+        setAutoBackupFolder(result.folder || '')
+        setAutoBackupCount(result.count ?? 0)
+        setAutoBackupError('')
+        if (fromUser) notify('success', `Respaldo guardado: ${result.path || 'carpeta de respaldos de GarPoz'}`)
+        void refreshAutoBackupInfo()
+      } else {
+        const savedAt = await saveInternalAutoBackup(backup)
+        setLastAutoBackupAt(savedAt)
+        setInternalAutoBackupAvailable(true)
+        setAutoBackupCount(1)
+        setAutoBackupError('')
+        if (fromUser) notify('success', 'Respaldo guardado dentro de la base local del navegador.')
+      }
+      ok = true
+      return true
+    } catch (error) {
+      autoBackupDirtyRef.current = true
+      const message = errorMessage(error, 'No se pudo guardar el respaldo automático.')
+      setAutoBackupError(message)
+      if (fromUser) notify('error', `No se pudo guardar el respaldo: ${message}`)
+      return false
+    } finally {
+      autoBackupRunningRef.current = false
+      if (fromUser) setAutoBackupBusy(false)
+      const waiters = autoBackupWaitersRef.current.splice(0)
+      for (const resolve of waiters) resolve(ok)
+      if (autoBackupAgainRef.current || (ok && autoBackupDirtyRef.current)) {
+        autoBackupAgainRef.current = false
+        scheduleAutoBackup(250)
+      }
+    }
+  }
+
+  async function restoreSelectedAutoBackup() {
+    try {
+      if (desktopApi) {
+        if (!selectedAutoBackup) { notify('warning', 'Selecciona un respaldo automático de la lista.'); return }
+        const result = await desktopApi.readBackup(selectedAutoBackup)
+        if (!result.ok || !result.json) throw new Error(result.error || 'No se pudo leer el respaldo automático.')
+        const backup = parseBackup(JSON.parse(result.json))
+        setPendingRestore({ backup, fileName: selectedAutoBackup })
+      } else {
+        const internal = await loadInternalAutoBackup()
+        if (!internal.backup) { notify('warning', 'Todavía no hay un respaldo automático interno.'); return }
+        setPendingRestore({ backup: internal.backup, fileName: `Respaldo automático interno (${formatClock(internal.savedAt)})` })
+      }
+    } catch (error) {
+      notify('error', `No se pudo abrir el respaldo automático: ${errorMessage(error, 'archivo inválido')}`)
+    }
+  }
+
+  async function openAutoBackupFolder() {
+    if (!desktopApi) return
+    try {
+      const result = await desktopApi.openBackupFolder()
+      if (!result.ok) throw new Error(result.error || 'No se pudo abrir la carpeta de respaldos.')
+    } catch (error) {
+      notify('error', errorMessage(error, 'No se pudo abrir la carpeta de respaldos.'))
+    }
+  }
+
+  /* ------------------------------ Borrador de venta en curso ------------------------------ */
+
+  function draftFromState(): PosDraft | null {
+    if (cart.length === 0) return null
+    return {
+      cart: cart.map((l) => ({
+        key: l.key, productId: l.productId, comboId: l.comboId, isCombo: l.isCombo, name: l.name,
+        barcode: l.barcode, price: l.price, quantity: l.quantity, discount: l.discount, stock: l.stock,
+        comboItems: l.comboItems,
+      })),
+      payMethod, cashReceived, payRef, selectedPersonId,
+      mixedPays: mixedPays.map((p) => ({ method: p.method, amount: Number.isFinite(Number(p.amount)) ? Number(p.amount) : 0, reference: p.reference || '' })),
+      savedAt: new Date().toISOString(),
+    }
+  }
+
+  function recoverPendingDraft() {
+    if (!pendingDraft) return
+    const restored: CartLine[] = []
+    for (const item of pendingDraft.cart) {
+      if (item.isCombo) {
+        const combo = combos.find((c) => c.id === item.comboId)
+        if (!combo || combo.status !== 'activo') continue
+        if (combo.products.length === 0 || combo.products.some((name) => !products.some((p) => p.name === name))) continue
+        const available = comboAdditionalAvailable(combo, restored)
+        if (available < 1) continue
+        const qty = Math.min(Math.max(1, Math.floor(item.quantity)), available)
+        const normal = comboNormalPrice(combo, products)
+        const comboItems = combo.products.map((name) => {
+          const p = products.find((x) => x.name === name)!
+          return { productId: p.id, name: p.name, quantity: 1 }
+        })
+        restored.push({
+          key: `combo:${combo.id}`, productId: '', comboId: combo.id, isCombo: true, name: combo.name,
+          barcode: 'COMBO', price: normal, quantity: qty, discount: round2(Math.max(0, normal - combo.price)),
+          stock: available, comboItems,
+        })
+      } else {
+        const p = products.find((x) => x.id === item.productId) || products.find((x) => x.barcode !== '' && x.barcode === item.barcode)
+        if (!p || !p.active) continue
+        const demand = cartDemand(restored)
+        const available = Math.max(0, p.stock - (demand[p.id] || 0))
+        if (available < 1) continue
+        const existing = restored.find((l) => l.key === p.id)
+        const qty = Math.min(Math.max(1, Math.floor(item.quantity)), available)
+        if (existing) {
+          existing.quantity += qty
+        } else {
+          restored.push({ key: p.id, productId: p.id, name: p.name, barcode: p.barcode, price: p.salePrice, quantity: qty, discount: 0, stock: p.stock })
+        }
+      }
+    }
+    setPendingDraft(null)
+    if (restored.length === 0) {
+      void savePosDraft(null).catch(reportStorageError)
+      notify('warning', 'No se pudo recuperar la venta: los productos ya no existen o no tienen stock.')
+      return
+    }
+    setCart(restored)
+    setPayMethod((['efectivo', 'tarjeta', 'transferencia', 'por_pagar', 'mixto'].includes(pendingDraft.payMethod) ? pendingDraft.payMethod : 'efectivo') as PayMethod)
+    setCashReceived(pendingDraft.cashReceived || '')
+    setPayRef(pendingDraft.payRef || '')
+    setSelectedPersonId(persons.some((p) => p.id === pendingDraft.selectedPersonId) ? pendingDraft.selectedPersonId : '')
+    const validMixed = pendingDraft.mixedPays.filter((p) => isMixedMethod(p.method))
+    setMixedPays(validMixed.length > 0 ? validMixed.map((p) => ({ method: isMixedMethod(p.method) ? p.method : 'efectivo', amount: Number.isFinite(Number(p.amount)) ? Number(p.amount) : 0, reference: p.reference || '' })) : defaultMixedPays())
+    setDraftRecoveredAt(new Date().toISOString())
+    setActive('pos')
+    notify('success', `Venta en curso recuperada: ${restored.reduce((s, l) => s + l.quantity, 0)} artículo(s). Revisa existencias antes de cobrar.`, 5000)
+  }
+
+  function discardPendingDraft() {
+    setPendingDraft(null)
+    void savePosDraft(null).catch(reportStorageError)
+    notify('info', 'Borrador de venta descartado.')
   }
 
   function cartDemand(lines: CartLine[], excludeKey?: string): Record<string, number> {
@@ -779,21 +898,29 @@ export default function App() {
   function removeLine(key: string) { setCart((prev) => prev.filter((l) => l.key !== key)) }
 
   function finalizeSale(printTicket: boolean) {
+    // Bloqueo síncrono contra doble clic / doble Enter / doble Ctrl+P y durante una restauración.
+    if (saleCommitRef.current || restoreLockRef.current) return
     if (cart.length === 0) { notify('error', 'Agrega productos al carrito.'); return }
-    // validar stock actual (incluye productos usados dentro de combos)
+    // Validar stock actual (incluye productos usados dentro de combos) y números finitos.
     const demand = cartDemand(cart)
     for (const [pid, qty] of Object.entries(demand)) {
       const p = products.find((x) => x.id === pid)
-      if (!p || p.stock < qty) { notify('error', `Stock insuficiente: ${p?.name || 'producto'} (disponible ${p?.stock ?? 0}, requerido ${qty})`); return }
+      if (!p || !Number.isFinite(qty) || qty <= 0 || p.stock < qty) {
+        notify('error', `Stock insuficiente: ${p?.name || 'producto'} (disponible ${p?.stock ?? 0}, requerido ${qty})`)
+        return
+      }
     }
-    if (cartTotal <= 0) { notify('error', 'El total debe ser mayor a 0.'); return }
+    if (!Number.isFinite(cartTotal) || cartTotal <= 0) { notify('error', 'El total debe ser un monto válido mayor a 0.'); return }
 
     let payments: Sale['payments'] = []
     let paymentMethod: Sale['paymentMethod'] = payMethod
     let customerId: string | undefined
     let customerName: string | undefined
     if (payMethod === 'efectivo') {
-      if (cashReceivedNum < cartTotal) { notify('error', `El monto recibido (${mxn(cashReceivedNum)}) es menor al total (${mxn(cartTotal)}).`); return }
+      if (!Number.isFinite(cashReceivedNum) || cashReceivedNum < cartTotal) {
+        notify('error', `El monto recibido (${Number.isFinite(cashReceivedNum) ? mxn(cashReceivedNum) : 'inválido'}) es menor al total (${mxn(cartTotal)}).`)
+        return
+      }
       payments = [{ method: 'efectivo', amount: cartTotal }]
     } else if (payMethod === 'tarjeta' || payMethod === 'transferencia') {
       payments = [{ method: payMethod, amount: cartTotal, reference: payRef.trim() || undefined }]
@@ -805,33 +932,102 @@ export default function App() {
       payments = [{ method: 'por_pagar', amount: cartTotal }]
     } else {
       const valid = mixedPays.filter((p) => Number(p.amount) > 0)
+      if (valid.some((p) => !Number.isFinite(Number(p.amount)) || !isMixedMethod(p.method))) {
+        notify('error', 'Revisa los montos del pago mixto: hay un valor inválido.')
+        return
+      }
       const sum = valid.reduce((s, p) => s + Number(p.amount), 0)
-      if (Math.abs(sum - cartTotal) > 0.01) { notify('error', `El pago mixto no coincide con el total (faltante: ${mxn(cartTotal - sum)}).`); return }
-      payments = valid.map((p) => ({ method: p.method, amount: Number(p.amount), reference: p.reference?.trim() || undefined }))
+      if (valid.length === 0 || !Number.isFinite(sum) || Math.abs(sum - cartTotal) > 0.01) {
+        notify('error', `El pago mixto no coincide con el total (faltante: ${mxn(Number.isFinite(sum) ? cartTotal - sum : cartTotal)}).`)
+        return
+      }
+      payments = valid.map((p) => ({ method: p.method, amount: round2(Number(p.amount)), reference: p.reference?.trim() || undefined }))
       paymentMethod = 'mixto'
     }
 
+    saleCommitRef.current = true
+    setFinalizingSale(true)
+    const nowDate = new Date()
+    const now = nowDate.toTimeString().slice(0, 5)
+    const date = todayIso()
     const folio = nextFolio('V', sales.map((s) => s.folio))
-    const now = new Date().toTimeString().slice(0, 5)
+    const saleId = makeId('s')
+    const activityId = makeId('ac')
     const saleLines: SaleLine[] = cart.map((l) => ({
       productId: l.isCombo ? (l.comboId || l.key) : l.productId,
       name: l.name, barcode: l.barcode, quantity: l.quantity, price: l.price, discount: l.discount,
       total: Math.max(0, round2((l.price - l.discount) * l.quantity)),
       ...(l.isCombo ? { isCombo: true, comboId: l.comboId, regularPrice: l.price, comboItems: l.comboItems } : {}),
     }))
-    const sale: Sale = { id: `s-${Date.now()}`, folio, date: TODAY, time: now, cashier: 'Admin', items: cartItems, total: cartTotal, paymentMethod, payments, status: 'activa', customerId, customerName, paid: paymentMethod === 'por_pagar' ? false : true, paidAmount: paymentMethod === 'por_pagar' ? 0 : cartTotal, lines: saleLines }
-    setSales((prev) => [sale, ...prev])
-    setProducts((prev) => prev.map((p) => demand[p.id] ? { ...p, stock: Math.max(0, p.stock - demand[p.id]) } : p))
+    const sale: Sale = { id: saleId, folio, date, time: now, cashier: 'Admin', items: cartItems, total: round2(cartTotal), paymentMethod, payments, status: 'activa', customerId, customerName, paid: paymentMethod === 'por_pagar' ? false : true, paidAmount: paymentMethod === 'por_pagar' ? 0 : round2(cartTotal), lines: saleLines }
+    const nextSales = [sale, ...sales]
+    const nextProducts = products.map((p) => demand[p.id] ? { ...p, stock: Math.max(0, p.stock - demand[p.id]) } : p)
     const methodLabel = paymentMethod === 'mixto' ? 'Mixto' : paymentMethod === 'por_pagar' ? `Por pagar (${customerName})` : paymentMethod.charAt(0).toUpperCase() + paymentMethod.slice(1)
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: nueva venta', ref: folio, amount: cartTotal, text: `Venta ${folio} (${methodLabel}) — ${mxn(cartTotal)}` })
+    const activityItem: ActivityItem = { id: activityId, date, time: now, type: 'registro', detail: 'Registro: nueva venta', ref: folio, amount: round2(cartTotal), text: `Venta ${folio} (${methodLabel}) — ${mxn(cartTotal)}` }
+    const nextActivity = [activityItem, ...activity]
+    // La venta, el stock, el movimiento y el borrador se guardan en UNA sola transacción atómica.
+    // Solo cuando IndexedDB confirma la transacción se vacía el carrito y se manda el ticket a la
+    // impresora: así un corte de luz no deja una venta cobrada sin registrar ni un ticket impreso
+    // de una venta que no se guardó.
+    if (draftSaveTimerRef.current != null) {
+      window.clearTimeout(draftSaveTimerRef.current)
+      draftSaveTimerRef.current = null
+    }
+    autoBackupDirtyRef.current = true
+    const printConfig = effectivePrinter()
+    const shouldPrint = printTicket || normalizePrinterSettings(printConfig).autoPrint
+    const paidTotal = round2(cartTotal)
+    const previousCart = cart
+    const previousIndex = selectedCartIndex
+    const previousPayMethod = payMethod
+    const previousCashReceived = cashReceived
+    const previousPayRef = payRef
+    const previousPerson = selectedPersonId
+    const previousMixedPays = mixedPays
+    setSales(nextSales)
+    setProducts(nextProducts)
+    setActivity(nextActivity)
     setCart([])
+    setSelectedCartIndex(null)
     setCashReceived('')
     setPayRef('')
     setSelectedPersonId('')
-    setMixedPays([{ method: 'efectivo', amount: 0, reference: '' }, { method: 'tarjeta', amount: 0, reference: '' }])
-    const printed = printTicket || printer.autoPrint
-    notify('success', `Venta ${folio} registrada por ${mxn(cartTotal)}${printed ? ` — ticket enviado a impresión (${printer.copies} copia(s), ${printer.width} mm)` : ''}.`, 5000)
-    window.setTimeout(() => scanInputRef.current?.focus(), 0)
+    setMixedPays(defaultMixedPays())
+    setDraftRecoveredAt(null)
+    void saveCollectionsAtomic(
+      { sales: nextSales, products: nextProducts, activity: nextActivity },
+      { posDraft: null },
+    ).then(() => {
+      setDraftRecoveredAt(null)
+      notify('success', `Venta ${folio} registrada por ${mxn(paidTotal)}${shouldPrint ? ' — enviando ticket a impresión…' : '.'}`, 4500)
+      if (shouldPrint) void printSaleTicket(sale, {}, printConfig)
+      window.setTimeout(() => scanInputRef.current?.focus(), 0)
+    }).catch((error) => {
+      // La transacción no se confirmó: se restaura el carrito y los datos en pantalla para que
+      // el usuario pueda reintentar el cobro sin duplicar la venta.
+      setSales(sales)
+      setProducts(products)
+      setActivity(activity)
+      setCart(previousCart)
+      setSelectedCartIndex(previousIndex)
+      setPayMethod(previousPayMethod)
+      setCashReceived(previousCashReceived)
+      setPayRef(previousPayRef)
+      setSelectedPersonId(previousPerson)
+      setMixedPays(previousMixedPays)
+      reportStorageError(error)
+      notify('error', `No se pudo registrar la venta ${folio}: ${storageErrorMessage(error)}. El carrito se conservó; inténtalo de nuevo.`, 8000)
+    }).finally(() => {
+      saleCommitRef.current = false
+      setFinalizingSale(false)
+      for (const resolve of saleCommitWaitersRef.current.splice(0)) resolve()
+    })
+  }
+
+  /** Espera a que termine una venta que se está guardando (para que la nube o una restauración no la pisen). */
+  function waitForSaleCommit(): Promise<void> {
+    if (!saleCommitRef.current) return Promise.resolve()
+    return new Promise<void>((resolve) => { saleCommitWaitersRef.current.push(resolve) })
   }
 
   function handleMakeCut() {
@@ -843,15 +1039,28 @@ export default function App() {
     const folio = nextFolio('CORTE', cuts.map((c) => c.folio))
     const now = new Date().toTimeString().slice(0, 5)
     const cut: CashCut = {
-      id: `k-${Date.now()}`, folio, date: TODAY, time: now,
+      id: makeId('k'), folio, date: TODAY, time: now,
       openedAt: '08:00', closedAt: now,
       totalSales: total, tickets: todayActive.length, cash: totals.efectivo, card: totals.tarjeta, transfer: totals.transferencia, pending: totals.por_pagar,
       cancelled: sales.filter((s) => s.date === TODAY && s.status === 'cancelada').reduce((s, x) => s + x.total, 0), expectedCash: totals.efectivo, status: 'cerrado',
     }
     setCuts((prev) => [cut, ...prev])
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: cut.time, type: 'corte', detail: 'Corte', ref: folio, amount: total, text: `Corte ${folio} generado — total ${mxn(total)}` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: cut.time, type: 'corte', detail: 'Corte', ref: folio, amount: total, text: `Corte ${folio} generado — total ${mxn(total)}` })
     notify('success', `Corte ${folio} generado — total ${mxn(total)}`)
     setActive('caja')
+  }
+
+  function requestDeleteCut(id: string) {
+    setCutToDeleteId(id)
+  }
+
+  function confirmDeleteCut() {
+    const cut = cuts.find((c) => c.id === cutToDeleteId)
+    if (!cut) { setCutToDeleteId(null); return }
+    setCuts((prev) => prev.filter((c) => c.id !== cut.id))
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'corte', detail: 'Corte', ref: cut.folio, amount: cut.totalSales, text: `Corte ${cut.folio} eliminado — total ${mxn(cut.totalSales)}` })
+    notify('success', `Corte ${cut.folio} eliminado.`)
+    setCutToDeleteId(null)
   }
 
   function resolveCategory(rawName: string): string | null {
@@ -868,25 +1077,167 @@ export default function App() {
     if (!name) { notify('warning', 'Selecciona o escribe un proveedor.'); return null }
     const existing = suppliers.find((s) => s.name.toLowerCase() === name.toLowerCase())
     if (existing) return existing.name
-    setSuppliers((prev) => prev.some((s) => s.name.toLowerCase() === name.toLowerCase()) ? prev : [...prev, { id: `sup-${Date.now()}`, name }])
+    setSuppliers((prev) => prev.some((s) => s.name.toLowerCase() === name.toLowerCase()) ? prev : [...prev, { id: makeId('sup'), name }])
     return name
+  }
+
+  function openNewProduct() {
+    setEditingProductId(null)
+    setProductForm(emptyProductForm())
+    setShowProductForm(true)
+  }
+
+  function openEditProduct(product: Product) {
+    setEditingProductId(product.id)
+    setProductForm({
+      name: product.name,
+      barcode: product.barcode || '',
+      category: product.category,
+      brand: product.brand || '',
+      supplier: product.supplier || '',
+      salePrice: String(product.salePrice),
+      cost: String(product.cost),
+      stock: String(product.stock),
+      minStock: String(product.minStock),
+      unit: normalizeProductUnit(product.unit),
+      purchaseDate: product.purchaseDate || '',
+      expiryDate: product.expiryDate || '',
+    })
+    setActionProductId(null)
+    setShowProductForm(true)
+  }
+
+  function closeProductForm() {
+    setShowProductForm(false)
+    setEditingProductId(null)
+  }
+
+  /** Avisa en cuanto el código escaneado coincide con un producto ya registrado. */
+  function handleProductBarcodeChange(value: string) {
+    const before = findProductByBarcode(productForm.barcode, editingProductId)
+    const next = findProductByBarcode(value, editingProductId)
+    setProductForm((f) => ({ ...f, barcode: value }))
+    if (next && next.id !== before?.id) {
+      notify('warning', `El código de barras "${value.trim()}" ya está registrado en "${next.name}".`, 5000)
+    }
   }
 
   function handleCreateProduct(e: React.FormEvent): boolean {
     e.preventDefault()
     const name = productForm.name.trim()
     if (!name) { notify('warning', 'Escribe el nombre del producto.'); return false }
+    const barcode = productForm.barcode.trim()
+    if (products.some((p) => p.name.trim().toLowerCase() === name.toLowerCase())) {
+      notify('warning', `Ya existe un producto llamado "${name}".`); return false
+    }
+    const duplicateBarcode = findProductByBarcode(barcode)
+    if (duplicateBarcode) {
+      notify('warning', `El código de barras "${barcode}" ya está registrado en "${duplicateBarcode.name}".`); return false
+    }
+    const salePrice = Number(productForm.salePrice)
+    if (!Number.isFinite(salePrice) || salePrice < 0) { notify('warning', 'Escribe un precio de venta válido (0 o mayor).'); return false }
+    const cost = productForm.cost.trim() === '' ? 0 : Number(productForm.cost)
+    if (!Number.isFinite(cost) || cost < 0) { notify('warning', 'El costo debe ser un número válido (0 o mayor).'); return false }
+    const stock = productForm.stock.trim() === '' ? 0 : Number(productForm.stock)
+    if (!Number.isFinite(stock) || stock < 0) { notify('warning', 'Las existencias deben ser un número válido (0 o mayor).'); return false }
+    const minStock = productForm.minStock.trim() === '' ? 0 : Number(productForm.minStock)
+    if (!Number.isFinite(minStock) || minStock < 0) { notify('warning', 'El stock mínimo debe ser un número válido (0 o mayor).'); return false }
     const category = resolveCategory(productForm.category)
     if (!category) return false
     const supplier = resolveSupplier(productForm.supplier)
     if (!supplier) return false
-    const id = `p-${Date.now()}`
-    const newProduct: Product = { id, name, barcode: productForm.barcode.trim(), category, brand: productForm.brand.trim() || undefined, supplier, salePrice: Number(productForm.salePrice || 0), cost: Number(productForm.cost || 0), stock: Number(productForm.stock || 0), minStock: Number(productForm.minStock || 0), unit: productForm.unit || 'pieza', active: true, purchaseDate: productForm.purchaseDate || undefined, expiryDate: productForm.expiryDate || undefined }
+    const id = makeId('p')
+    const newProduct: Product = { id, name, barcode, category, brand: productForm.brand.trim() || undefined, supplier, salePrice: round2(salePrice), cost: round2(cost), stock, minStock, unit: normalizeProductUnit(productForm.unit), active: true, purchaseDate: productForm.purchaseDate || undefined, expiryDate: productForm.expiryDate || undefined }
     setProducts((prev) => [newProduct, ...prev])
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado: ${newProduct.name}${newProduct.barcode ? ' (' + newProduct.barcode + ')' : ''}` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado: ${newProduct.name}${newProduct.barcode ? ' (' + newProduct.barcode + ')' : ''}` })
     notify('success', `Producto registrado: ${newProduct.name}`)
-    setProductForm({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', stock: '', minStock: '', unit: 'pieza', purchaseDate: '', expiryDate: '' })
+    setProductForm(emptyProductForm())
     return true
+  }
+
+  /** Edita información del producto sin tocar proveedor, existencias ni historial. */
+  function handleUpdateProduct(e: React.FormEvent): boolean {
+    e.preventDefault()
+    const prev = editingProductId ? products.find((p) => p.id === editingProductId) : null
+    if (!prev) { notify('error', 'No se encontró el producto que intentas editar.'); return false }
+    const name = productForm.name.trim()
+    if (!name) { notify('warning', 'Escribe el nombre del producto.'); return false }
+    if (products.some((p) => p.id !== prev.id && p.name.trim().toLowerCase() === name.toLowerCase())) {
+      notify('warning', `Ya existe otro producto llamado "${name}".`); return false
+    }
+    const barcode = productForm.barcode.trim()
+    const duplicateBarcode = findProductByBarcode(barcode, prev.id)
+    if (duplicateBarcode) {
+      notify('warning', `El código de barras "${barcode}" ya está registrado en "${duplicateBarcode.name}".`); return false
+    }
+    const salePrice = Number(productForm.salePrice)
+    if (!Number.isFinite(salePrice) || salePrice < 0) { notify('warning', 'Escribe un precio de venta válido (0 o mayor).'); return false }
+    const cost = productForm.cost.trim() === '' ? 0 : Number(productForm.cost)
+    if (!Number.isFinite(cost) || cost < 0) { notify('warning', 'El costo debe ser un número válido (0 o mayor).'); return false }
+    const minStock = productForm.minStock.trim() === '' ? 0 : Number(productForm.minStock)
+    if (!Number.isFinite(minStock) || minStock < 0) { notify('warning', 'El stock mínimo debe ser un número válido (0 o mayor).'); return false }
+    const category = resolveCategory(productForm.category)
+    if (!category) return false
+    const updated: Product = {
+      ...prev,
+      name,
+      barcode,
+      category,
+      brand: productForm.brand.trim() || undefined,
+      salePrice: round2(salePrice),
+      cost: round2(cost),
+      minStock,
+      unit: normalizeProductUnit(productForm.unit),
+      purchaseDate: productForm.purchaseDate || undefined,
+      expiryDate: productForm.expiryDate || undefined,
+      // Proveedor, existencias, estado e identificador se conservan intactos.
+      supplier: prev.supplier,
+      stock: prev.stock,
+      active: prev.active,
+      id: prev.id,
+    }
+    setProducts((list) => list.map((p) => p.id === prev.id ? updated : p))
+    if (prev.name !== name) {
+      setCombos((list) => list.map((c) => c.products.includes(prev.name)
+        ? { ...c, products: c.products.map((n) => n === prev.name ? name : n) }
+        : c))
+    }
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: updated.barcode || updated.id, amount: 0, text: `Producto actualizado: ${prev.name} → ${updated.name}${prev.supplier ? ` · proveedor conservado (${prev.supplier})` : ''}` })
+    notify('success', `Producto actualizado: ${updated.name}`)
+    setShowProductForm(false)
+    setEditingProductId(null)
+    setProductForm(emptyProductForm())
+    return true
+  }
+
+  function handleSubmitProduct(e: React.FormEvent): boolean {
+    return editingProductId ? handleUpdateProduct(e) : handleCreateProduct(e)
+  }
+
+  function openProductActions(p: Product) {
+    setActionProductId(p.id)
+    setQuickPrice(String(p.salePrice))
+    setQuickCost(String(p.cost))
+  }
+
+  /** Cambio rápido de precio y costo sin tocar ningún otro campo del producto. */
+  function saveQuickPriceCost() {
+    const p = products.find((x) => x.id === actionProductId)
+    if (!p) return
+    const price = Number(quickPrice)
+    if (quickPrice.trim() === '' || !Number.isFinite(price) || price < 0) {
+      notify('warning', 'Escribe un precio de venta válido (0 o mayor).'); return
+    }
+    const cost = quickCost.trim() === '' ? 0 : Number(quickCost)
+    if (!Number.isFinite(cost) || cost < 0) {
+      notify('warning', 'El costo debe ser un número válido (0 o mayor).'); return
+    }
+    const nextPrice = round2(price)
+    const nextCost = round2(cost)
+    setProducts((list) => list.map((x) => x.id === p.id ? { ...x, salePrice: nextPrice, cost: nextCost } : x))
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: p.barcode || p.id, amount: 0, text: `Precio/costo actualizado: ${p.name} — precio ${mxn(p.salePrice)} → ${mxn(nextPrice)}, costo ${mxn(p.cost)} → ${mxn(nextCost)}` })
+    notify('success', `Precio y costo actualizados: ${p.name}`)
+    setActionProductId(null)
   }
 
   function cancelSale(saleId: string) {
@@ -908,7 +1259,7 @@ export default function App() {
       setProducts((prev) => prev.map((p) => restore[p.id] ? { ...p, stock: p.stock + restore[p.id] } : p))
     }
     const now = new Date().toTimeString().slice(0, 5)
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: cancelación', ref: sale.folio, amount: sale.total, text: `Venta ${sale.folio} cancelada — ${reason}${cancelNote.trim() ? ` (${cancelNote.trim()})` : ''}` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: cancelación', ref: sale.folio, amount: sale.total, text: `Venta ${sale.folio} cancelada — ${reason}${cancelNote.trim() ? ` (${cancelNote.trim()})` : ''}` })
     setShowCancelFor(null)
     setCancelReason('')
     setCancelNote('')
@@ -921,14 +1272,16 @@ export default function App() {
     if (!sale || sale.status === 'cancelada') return
     setSales((prev) => prev.map((s) => s.id === saleId ? { ...s, status: 'con_cambio', cancelNote: note } : s))
     const now = new Date().toTimeString().slice(0, 5)
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: cambio', ref: sale.folio, amount: sale.total, text: `Cambio registrado en ${sale.folio} — ${note}` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: cambio', ref: sale.folio, amount: sale.total, text: `Cambio registrado en ${sale.folio} — ${note}` })
     notify('info', `Cambio registrado en ${sale.folio}`)
   }
 
   function applyStockAdjust() {
     if (!adjustProductId) return
     const qty = Number(adjustQty)
-    if (!Number.isFinite(qty) || qty <= 0) { notify('warning', 'Escribe una cantidad válida mayor a 0.'); return }
+    if (!Number.isFinite(qty) || (adjustType === 'conteo' ? qty < 0 : qty <= 0)) {
+      notify('warning', adjustType === 'conteo' ? 'Escribe una cantidad válida (0 o mayor).' : 'Escribe una cantidad válida mayor a 0.'); return
+    }
     const reason = adjustReason.trim()
     if (!reason) { notify('warning', 'Escribe el motivo del ajuste.'); return }
     const p = products.find((x) => x.id === adjustProductId)
@@ -941,7 +1294,7 @@ export default function App() {
     setProducts((prev) => prev.map((x) => x.id === adjustProductId ? { ...x, stock: nextStock } : x))
     const now = new Date().toTimeString().slice(0, 5)
     const delta = nextStock - p.stock
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: ajuste inventario', ref: `AJ-${p.barcode || p.id}`, amount: 0, text: `Ajuste ${p.name}: ${delta >= 0 ? '+' : ''}${delta} (stock ${p.stock} -> ${nextStock}) - ${reason}` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: ajuste inventario', ref: `AJ-${p.barcode || p.id}`, amount: 0, text: `Ajuste ${p.name}: ${delta >= 0 ? '+' : ''}${delta} (stock ${p.stock} -> ${nextStock}) - ${reason}` })
     notify('success', `Stock ajustado: ${p.name} (${p.stock} → ${nextStock})`)
     setAdjustProductId(null); setAdjustQty(''); setAdjustReason(''); setAdjustType('aumentar')
   }
@@ -959,12 +1312,22 @@ export default function App() {
     const first = products[0]
     setPurchaseForm({ supplier: '', date: TODAY, status: 'recibida', lines: [{ productId: first?.id || '', lookup: first?.name || '', quantity: 1, unitCost: first?.cost || 0 }] })
     setPurchaseNewProductOpen(false)
-    setPurchaseNewProduct({ name: '', barcode: '', category: '', supplier: '', salePrice: '', cost: '', minStock: '', unit: 'pieza' })
+    setPurchaseNewProduct(emptyPurchaseNewProduct())
   }
 
   function closePurchaseForm() {
     resetPurchaseForm()
     setShowPurchaseForm(false)
+  }
+
+  /** Avisa al instante si el código escaneado al crear un producto desde compras ya existe. */
+  function handlePurchaseNewBarcodeChange(value: string) {
+    const before = findProductByBarcode(purchaseNewProduct.barcode)
+    const next = findProductByBarcode(value)
+    setPurchaseNewProduct((prev) => ({ ...prev, barcode: value }))
+    if (next && next.id !== before?.id) {
+      notify('warning', `El código de barras "${value.trim()}" ya está registrado en "${next.name}".`, 5000)
+    }
   }
 
   function addNewProductToPurchase() {
@@ -976,18 +1339,26 @@ export default function App() {
     if (!Number.isFinite(salePrice) || salePrice <= 0) { notify('warning', 'Escribe un precio de venta mayor a 0.'); return }
     const cost = Number(purchaseNewProduct.cost || 0)
     if (!Number.isFinite(cost) || cost < 0) { notify('warning', 'El costo no puede ser negativo.'); return }
+    const minStock = purchaseNewProduct.minStock.trim() === '' ? 0 : Number(purchaseNewProduct.minStock)
+    if (!Number.isFinite(minStock) || minStock < 0) { notify('warning', 'El stock mínimo debe ser un número válido (0 o mayor).'); return }
     const rawSupplier = (purchaseNewProduct.supplier || purchaseForm.supplier).trim()
     if (!rawSupplier) { notify('warning', 'Selecciona o escribe un proveedor para la compra o para el nuevo producto.'); return }
     if (products.some((p) => p.name.trim().toLowerCase() === name.toLowerCase())) { notify('warning', `Ya existe un producto llamado "${name}".`); return }
+    const newBarcode = purchaseNewProduct.barcode.trim()
+    const duplicateBarcode = findProductByBarcode(newBarcode)
+    if (duplicateBarcode) {
+      notify('warning', `El código de barras "${newBarcode}" ya está registrado en "${duplicateBarcode.name}".`); return
+    }
     const category = resolveCategory(rawCategory)
     if (!category) return
     const supplierName = resolveSupplier(rawSupplier)
     if (!supplierName) return
-    const id = `p-${Date.now()}`
+    const id = makeId('p')
     const newProduct: Product = {
-      id, name, barcode: purchaseNewProduct.barcode.trim(), category,
-      supplier: supplierName, salePrice, cost, stock: 0,
-      minStock: Math.max(0, Number(purchaseNewProduct.minStock || 0)), unit: purchaseNewProduct.unit || 'pieza', active: true,
+      id, name, barcode: newBarcode, category,
+      brand: purchaseNewProduct.brand.trim() || undefined,
+      supplier: supplierName, salePrice: round2(salePrice), cost: round2(cost), stock: 0,
+      minStock, unit: normalizeProductUnit(purchaseNewProduct.unit), active: true,
     }
     setProducts((prev) => [newProduct, ...prev])
     setPurchaseForm((prev) => ({
@@ -995,36 +1366,53 @@ export default function App() {
       supplier: prev.supplier || supplierName,
       lines: [...prev.lines, { productId: id, lookup: name, quantity: 1, unitCost: cost }],
     }))
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado desde compra: ${name}${newProduct.barcode ? ` (${newProduct.barcode})` : ''}` })
-    setPurchaseNewProduct({ name: '', barcode: '', category: '', supplier: supplierName, salePrice: '', cost: '', minStock: '', unit: 'pieza' })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado desde compra: ${name}${newProduct.barcode ? ` (${newProduct.barcode})` : ''}` })
+    setPurchaseNewProduct({ ...emptyPurchaseNewProduct(), supplier: supplierName })
     setPurchaseNewProductOpen(false)
     notify('success', `Producto "${name}" creado y agregado a la lista de compra.`)
   }
 
+  function addReceivedLinesToStock(lines: Purchase['lines']) {
+    // Agrupa por producto: si una compra trae el mismo producto en varias líneas, se suma todo el stock.
+    const addQty: Record<string, number> = {}
+    const nextCost: Record<string, number> = {}
+    for (const line of lines) {
+      if (!line.productId || !Number.isFinite(line.quantity) || line.quantity <= 0 || !Number.isFinite(line.unitCost) || line.unitCost < 0) continue
+      addQty[line.productId] = (addQty[line.productId] || 0) + line.quantity
+      nextCost[line.productId] = line.unitCost
+    }
+    if (Object.keys(addQty).length === 0) return
+    setProducts((prev) => prev.map((p) => addQty[p.id]
+      ? { ...p, stock: p.stock + addQty[p.id], cost: nextCost[p.id] !== undefined ? nextCost[p.id] : p.cost }
+      : p))
+  }
+
   function submitPurchase(status: 'recibida' | 'borrador') {
     if (!purchaseForm.supplier.trim()) { notify('warning', 'Selecciona o escribe un proveedor para la compra.'); return }
-    const lines = purchaseForm.lines.map((l) => {
+    const lines: Purchase['lines'] = []
+    for (const l of purchaseForm.lines) {
+      if (!l.productId && !l.lookup.trim()) continue
       const pr = products.find((x) => x.id === l.productId)
-      return { productId: l.productId, productName: pr?.name || 'Producto', barcode: pr?.barcode || '', quantity: Number(l.quantity), unitCost: Number(l.unitCost) }
-    }).filter((l) => l.productId && l.quantity > 0)
+      if (!pr) { notify('warning', `Selecciona un producto válido en la compra (${l.lookup.trim() || 'línea sin producto'}).`); return }
+      const quantity = Number(l.quantity)
+      if (!Number.isFinite(quantity) || quantity <= 0) { notify('warning', `Cantidad inválida para ${pr.name}: debe ser mayor a 0.`); return }
+      const unitCost = Number(l.unitCost)
+      if (!Number.isFinite(unitCost) || unitCost < 0) { notify('warning', `Costo inválido para ${pr.name}: no puede ser negativo.`); return }
+      lines.push({ productId: pr.id, productName: pr.name, barcode: pr.barcode, quantity, unitCost: round2(unitCost) })
+    }
     if (lines.length === 0) { notify('warning', 'Agrega al menos un producto a la compra.'); return }
     const supplierName = resolveSupplier(purchaseForm.supplier)
     if (!supplierName) return
-    const total = lines.reduce((s2, l) => s2 + l.quantity * l.unitCost, 0)
+    const total = round2(lines.reduce((s2, l) => s2 + l.quantity * l.unitCost, 0))
     const folio = nextFolio('COMP', purchases.map((pu) => pu.folio))
     const now = new Date().toTimeString().slice(0, 5)
-    const purchase = { id: `c-${Date.now()}`, folio, supplier: supplierName, date: `${purchaseForm.date} ${now}`, status, lines, total }
+    const purchase: Purchase = { id: makeId('c'), folio, supplier: supplierName, date: `${purchaseForm.date} ${now}`, status, lines, total }
     setPurchases((prev) => [purchase, ...prev])
     if (status === 'recibida') {
-      setProducts((prev) => prev.map((p) => {
-        const line = lines.find((l) => l.productId === p.id)
-        if (!line) return p
-        const nextCost = line.unitCost !== p.cost ? line.unitCost : p.cost
-        return { ...p, stock: p.stock + line.quantity, cost: nextCost }
-      }))
-      pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: compra', ref: folio, amount: total, text: `Compra ${folio} recibida (${purchase.supplier}) - ${mxn(total)}` })
+      addReceivedLinesToStock(lines)
+      pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: compra', ref: folio, amount: total, text: `Compra ${folio} recibida (${purchase.supplier}) - ${mxn(total)}` })
     } else {
-      pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: compra', ref: folio, amount: total, text: `Compra ${folio} guardada como borrador (${purchase.supplier})` })
+      pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: compra', ref: folio, amount: total, text: `Compra ${folio} guardada como borrador (${purchase.supplier})` })
     }
     resetPurchaseForm()
     setShowPurchaseForm(false)
@@ -1037,16 +1425,60 @@ export default function App() {
     const pu = purchases.find((x) => x.id === id)
     if (!pu || pu.status !== 'borrador') return
     setPurchases((prev) => prev.map((x) => x.id === id ? { ...x, status: 'recibida' } : x))
-    setProducts((prev) => prev.map((p) => {
-      const line = pu.lines.find((l) => l.productId === p.id)
-      if (!line) return p
-      return { ...p, stock: p.stock + line.quantity, cost: line.unitCost !== p.cost ? line.unitCost : p.cost }
-    }))
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: compra', ref: pu.folio, amount: pu.total, text: `Compra ${pu.folio} recibida (${pu.supplier}) - ${mxn(pu.total)}` })
+    addReceivedLinesToStock(pu.lines)
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: compra', ref: pu.folio, amount: pu.total, text: `Compra ${pu.folio} recibida (${pu.supplier}) - ${mxn(pu.total)}` })
     notify('success', `Compra ${pu.folio} recibida — ${mxn(pu.total)}`)
   }
 
-  function applySnapshot(snapshot: DatabaseSnapshot, legacyPrinterFallback = false) {
+  function purchaseDemand(lines: Purchase['lines']): Record<string, number> {
+    const demand: Record<string, number> = {}
+    for (const line of lines) {
+      if (!line.productId || !Number.isFinite(line.quantity) || line.quantity <= 0) continue
+      demand[line.productId] = (demand[line.productId] || 0) + line.quantity
+    }
+    return demand
+  }
+
+  /** Compras recibidas cuyo stock ya se vendió no se pueden eliminar (nunca dejar stock negativo). */
+  function purchaseDeleteBlockers(purchase: Purchase): string[] {
+    if (purchase.status !== 'recibida') return []
+    const demand = purchaseDemand(purchase.lines)
+    const blockers: string[] = []
+    for (const [productId, qty] of Object.entries(demand)) {
+      const product = products.find((p) => p.id === productId)
+      if (!product) continue
+      if (product.stock < qty) blockers.push(`${product.name} (stock actual ${product.stock}, se necesitan ${qty})`)
+    }
+    return blockers
+  }
+
+  function confirmDeletePurchase() {
+    const pu = purchases.find((x) => x.id === purchaseToDeleteId)
+    if (!pu) { setPurchaseToDeleteId(null); return }
+    let reversedStock = false
+    if (pu.status === 'recibida') {
+      const blockers = purchaseDeleteBlockers(pu)
+      if (blockers.length > 0) {
+        notify('error', `No se puede eliminar ${pu.folio}: ${blockers.join('; ')}.`, 7000)
+        return
+      }
+      const demand = purchaseDemand(pu.lines)
+      setProducts((prev) => prev.map((p) => demand[p.id]
+        ? { ...p, stock: Math.max(0, Math.round((p.stock - demand[p.id]) * 1000) / 1000) }
+        : p))
+      reversedStock = true
+    }
+    setPurchases((prev) => prev.filter((x) => x.id !== pu.id))
+    pushActivity({
+      id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: compra',
+      ref: pu.folio, amount: pu.total,
+      text: `Compra ${pu.folio} eliminada (${pu.supplier}) — ${mxn(pu.total)}${reversedStock ? ' · existencias revertidas' : ''}`,
+    })
+    notify('success', `Compra ${pu.folio} eliminada${reversedStock ? ' y existencias revertidas' : ''}.`)
+    setPurchaseToDeleteId(null)
+  }
+
+  function applySnapshot(snapshot: DatabaseSnapshot, legacyPrinterFallback = false, options?: { keepUnsavedPrinter?: boolean }) {
     setProducts([...snapshot.products].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)))
     setSales([...snapshot.sales].sort(byDateTimeDesc))
     setPurchases([...snapshot.purchases].sort((a, b) => b.date.localeCompare(a.date) || byIdDesc(a.id, b.id)))
@@ -1056,11 +1488,25 @@ export default function App() {
     setSuppliers([...snapshot.suppliers].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)).map((s) => ({ id: s.id, name: s.name, visitDays: s.visitDays })))
     setPersons([...snapshot.persons].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)))
     setCombos(snapshot.combos.map((c) => ({ ...c, products: Array.isArray(c.products) ? c.products : [], status: c.status === 'inactivo' ? 'inactivo' : 'activo' })))
-    const storedPrinter = snapshot.meta.printer
-      ? normalizePrinterSettings(snapshot.meta.printer)
-      : legacyPrinterFallback ? loadLegacyPrinterSettings() : DEFAULT_PRINTER
+    const storedPrinter = withoutPrinterDevice(normalizePrinterSettings(
+      snapshot.meta.printer
+        ? snapshot.meta.printer
+        : legacyPrinterFallback ? loadLegacyPrinterSettings() : DEFAULT_PRINTER,
+    ))
+    const device = printerDeviceNameRef.current
+    const draft = printerDraftRef.current
+    // Si el usuario está editando la configuración de impresión/ticket sin guardar y llega
+    // un cambio de otro dispositivo, no se pisan sus ajustes en pantalla.
+    const draftDevice = desktopApi ? (draft.deviceName || '') : ''
+    const draftDirty = printerSettingsKey(withoutPrinterDevice(draft)) !== printerSettingsKey(printerRef.current)
+      || (desktopApi && draftDevice !== device)
     setPrinter(storedPrinter)
-    setPrinterDraft(storedPrinter)
+    if (options?.keepUnsavedPrinter && draftDirty) {
+      setPrinterDraft({ ...draft, ...(desktopApi ? { deviceName: draftDevice } : {}) })
+    } else {
+      setPrinterDraft({ ...storedPrinter, ...(device ? { deviceName: device } : {}) })
+    }
+    setIvaCustomMode(false)
     setCustomTemplates(snapshot.meta.ticketTemplates)
   }
 
@@ -1069,8 +1515,10 @@ export default function App() {
   useEffect(() => {
     let cancelled = false
     setHydrateError('')
-    Promise.all([loadDatabase(), loadCloudState()]).then(([snapshot, cloud]) => {
+    Promise.all([loadDatabase(), loadCloudState(), loadLocalPrinterDeviceName()]).then(([snapshot, cloud, localDevice]) => {
       if (cancelled) return
+      printerDeviceNameRef.current = localDevice || ''
+      setPrinterDeviceName(localDevice || '')
       applySnapshot(snapshot, true)
       cloudRef.current = {
         config: cloud.config,
@@ -1079,7 +1527,14 @@ export default function App() {
       }
       setCloudConfig(cloud.config)
       setCloudStatus(cloud.config ? { state: 'syncing', message: '', lastSyncedAt: null } : { state: 'local', message: '', lastSyncedAt: null })
+      if (snapshot.meta.autoBackupAt) setLastAutoBackupAt(snapshot.meta.autoBackupAt)
+      if (snapshot.meta.posDraft && snapshot.meta.posDraft.cart.length > 0) {
+        setPendingDraft(snapshot.meta.posDraft)
+      }
+      setDraftChecked(true)
       setHydrated(true)
+      void refreshAutoBackupInfo()
+      if (getDesktopApi()) void refreshPrinters(false)
     }).catch((error) => {
       if (!cancelled) setHydrateError(storageErrorMessage(error))
     })
@@ -1126,12 +1581,103 @@ export default function App() {
   }, [hydrated, categories, persistRetry])
   useEffect(() => {
     if (!hydrated) return
-    saveMetaValue('printer', printer).catch(reportStorageError)
+    // La impresora física concreta es preferencia local del equipo; la nube solo recibe la configuración general.
+    saveMetaValue('printer', withoutPrinterDevice(printer)).catch(reportStorageError)
   }, [hydrated, printer, persistRetry])
   useEffect(() => {
     if (!hydrated) return
     saveMetaValue('ticketTemplates', customTemplates).catch(reportStorageError)
   }, [hydrated, customTemplates, persistRetry])
+
+  // Fecha local reactiva (cambio de día con la app abierta).
+  useEffect(() => {
+    let lastToday = TODAY
+    const refreshToday = () => {
+      const next = todayIso()
+      if (next === lastToday) return
+      const previous = lastToday
+      lastToday = next
+      setTODAY(next)
+      setSalesDate((d) => (d === previous ? next : d))
+      setRangeEnd((d) => (d === previous ? next : d))
+      setReportEnd((d) => (d === previous ? next : d))
+    }
+    const timer = window.setInterval(refreshToday, 30000)
+    window.addEventListener('focus', refreshToday)
+    document.addEventListener('visibilitychange', refreshToday)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refreshToday)
+      document.removeEventListener('visibilitychange', refreshToday)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Respaldo automático: se guarda solo, sin internet, cada vez que cambian los datos.
+  useEffect(() => {
+    if (!hydrated) return
+    autoBackupDirtyRef.current = true
+    scheduleAutoBackup(700)
+  }, [hydrated, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates])
+
+  // Último intento de respaldo al cerrar la ventana de Windows (si hubo cambios pendientes).
+  useEffect(() => {
+    if (!desktopApi) return
+    const flush = () => {
+      if (!autoBackupDirtyRef.current || autoBackupRunningRef.current) return
+      autoBackupDirtyRef.current = false
+      try {
+        void desktopApi.saveAutoBackup(JSON.stringify(buildCurrentBackup())).catch(() => undefined)
+      } catch { /* el respaldo periódico ya guardó una versión previa */ }
+    }
+    const onVisibility = () => { if (document.visibilityState === 'hidden') flush() }
+    window.addEventListener('beforeunload', flush)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('beforeunload', flush)
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (autoBackupTimerRef.current != null) {
+        window.clearTimeout(autoBackupTimerRef.current)
+        autoBackupTimerRef.current = null
+      }
+    }
+  }, [desktopApi])
+
+  // Borrador de la venta en curso: si se corta la luz, al volver a abrir se ofrece recuperarla.
+  useEffect(() => {
+    if (!hydrated || !draftChecked || pendingDraft) return
+    if (draftSaveTimerRef.current != null) {
+      window.clearTimeout(draftSaveTimerRef.current)
+      draftSaveTimerRef.current = null
+    }
+    // Mientras se confirma una venta, la transacción atómica es dueña del borrador:
+    // no se borra antes de tiempo para que un corte de luz no pierda el carrito.
+    if (saleCommitRef.current) return
+    if (cart.length === 0) {
+      void savePosDraft(null).catch(reportStorageError)
+      return
+    }
+    const draft = draftFromState()
+    if (!draft) return
+    draftSaveTimerRef.current = window.setTimeout(() => {
+      draftSaveTimerRef.current = null
+      if (saleCommitRef.current) return
+      void savePosDraft(draft).catch(reportStorageError)
+    }, 300)
+    return () => {
+      if (draftSaveTimerRef.current != null) {
+        window.clearTimeout(draftSaveTimerRef.current)
+        draftSaveTimerRef.current = null
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated, draftChecked, pendingDraft, cart, payMethod, cashReceived, payRef, selectedPersonId, mixedPays])
+
+  // Lista de impresoras instaladas en Windows al entrar a Configuración.
+  useEffect(() => {
+    if (active !== 'configuracion' || !desktopApi) return
+    void refreshPrinters(false)
+  }, [active])
 
   /* ------------------------- Base de datos compartida (multidispositivo) ------------------------- */
 
@@ -1149,7 +1695,7 @@ export default function App() {
         suppliers: s.suppliers,
         categories: s.categories,
       },
-      { printer: s.printer, ticketTemplates: s.customTemplates },
+      { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates },
     )
   }
 
@@ -1161,7 +1707,7 @@ export default function App() {
         ticketTemplates: payload.meta.ticketTemplates,
         initializedAt: null,
       },
-    })
+    }, false, { keepUnsavedPrinter: true })
   }
 
   async function persistCloudBase(base: CloudPayload | null, revision: number) {
@@ -1175,18 +1721,50 @@ export default function App() {
   async function performCloudSync(): Promise<boolean> {
     const cfg = cloudRef.current.config
     if (!cfg) return true
+    const epoch = cloudEpochRef.current
+    const isStale = () => cloudEpochRef.current !== epoch || restoreLockRef.current
+    if (isStale()) return true
     const pulled = await cloudPull(cfg)
-    if (cloudRef.current.config !== cfg) return true
-    const storedBase = cloudRef.current.base
-    const storedRevision = cloudRef.current.revision
+    if (cloudRef.current.config !== cfg || isStale()) return true
 
     const finishSynced = async (base: CloudPayload | null, revision: number, persist = true) => {
-      if (cloudRef.current.config !== cfg) return
+      if (cloudRef.current.config !== cfg || isStale()) return
       cloudRef.current = { config: cfg, base, revision }
       if (base && persist) await persistCloudBase(base, revision)
-      if (cloudRef.current.config !== cfg) return
+      if (cloudRef.current.config !== cfg || isStale()) return
       setCloudStatus({ state: 'synced', message: '', lastSyncedAt: new Date().toISOString() })
     }
+
+    // Restauración explícita: la copia restaurada reemplaza la nube (conservando lo capturado después).
+    const forced = forceCloudOverwriteRef.current
+    if (forced && sameCloudConfig(forced.config, cfg)) {
+      let target = mergeCloudPayloads(forced.base, buildLocalPayload(), forced.base)
+      let revision = pulled.revision
+      let pushed = await cloudPush(cfg, target, revision)
+      let attempts = 0
+      while (!pushed.ok && attempts < 5) {
+        attempts += 1
+        revision = pushed.revision
+        target = mergeCloudPayloads(forced.base, buildLocalPayload(), forced.base)
+        pushed = await cloudPush(cfg, target, revision)
+      }
+      if (!pushed.ok) throw new Error('No se pudo subir el respaldo restaurado a la nube. Se reintentará automáticamente.')
+      if (isStale()) return true
+      const latestLocal = buildLocalPayload()
+      const nextLocal = mergeCloudPayloads(forced.base, latestLocal, target)
+      forceCloudOverwriteRef.current = null
+      await finishSynced(target, pushed.revision)
+      if (cloudRef.current.config !== cfg || isStale()) return true
+      if (!payloadsEqual(latestLocal, nextLocal)) {
+        applyCloudPayload(nextLocal)
+        syncAgainRef.current = true
+      }
+      return true
+    }
+    if (forced) forceCloudOverwriteRef.current = null
+
+    const storedBase = cloudRef.current.base
+    const storedRevision = cloudRef.current.revision
 
     // El espacio desapareció de la nube: se vuelve a crear con los datos locales para no perder nada.
     if (pulled.roomMissing) {
@@ -1204,11 +1782,12 @@ export default function App() {
         pushed = await cloudPush(cfg, target, revision)
       }
       if (!pushed.ok) throw new Error('No se pudo volver a crear el espacio en la nube. Se reintentará automáticamente.')
+      if (isStale()) return true
       const localNow = buildLocalPayload()
       const nextLocal = payloadsEqual(local, localNow) ? target : mergeCloudPayloads(local, localNow, target)
       await finishSynced(target, pushed.revision)
-      if (cloudRef.current.config !== cfg) return true
-      if (!payloadsEqual(localNow, nextLocal)) applyCloudPayload(nextLocal)
+      if (cloudRef.current.config !== cfg || isStale()) return true
+      if (!payloadsEqual(localNow, nextLocal)) { applyCloudPayload(nextLocal); syncAgainRef.current = true }
       return true
     }
 
@@ -1216,22 +1795,29 @@ export default function App() {
     const revision = pulled.revision
     const local = buildLocalPayload()
 
-    // Sin base local (dispositivo nuevo o conexión recuperada): la nube manda si ya tiene datos.
+    // Sin base local (dispositivo nuevo o conexión recuperada):
+    // - Si la nube no tiene datos de negocio, se publica lo local (aunque solo sea configuración).
+    // - Si la nube ya tiene datos y este equipo no, la nube manda para conectar el dispositivo.
+    // - Si ambos tienen datos distintos, se combinan sin borrar nada.
     if (!storedBase) {
       const localHasData = payloadHasUserData(local)
       const remoteHasData = payloadHasUserData(remote)
-      if (!localHasData) {
-        if (!payloadsEqual(local, remote)) applyCloudPayload(remote)
-        await finishSynced(remote, revision)
-        return true
-      }
       if (!remoteHasData) {
+        if (payloadsEqual(local, remote)) {
+          await finishSynced(remote, revision)
+          return true
+        }
         const pushed = await cloudPush(cfg, local, revision)
         if (!pushed.ok) throw new Error('La nube cambió mientras se conectaba. Se reintentará automáticamente.')
         await finishSynced(local, pushed.revision)
         return true
       }
-      if (payloadsEqual(local, remote)) {
+      if (!localHasData || payloadsEqual(local, remote)) {
+        if (!payloadsEqual(local, remote)) {
+          // Si el usuario registró algo mientras se consultaba la nube, no se pisa: se reintenta.
+          if (saleCommitRef.current || !payloadsEqual(buildLocalPayload(), local)) { syncAgainRef.current = true; return true }
+          applyCloudPayload(remote)
+        }
         await finishSynced(remote, revision)
         return true
       }
@@ -1252,8 +1838,8 @@ export default function App() {
       const latestLocal = buildLocalPayload()
       const nextLocal = payloadsEqual(local, latestLocal) ? target : mergeCloudPayloads(local, latestLocal, target)
       await finishSynced(target, pushed.revision)
-      if (cloudRef.current.config !== cfg) return true
-      if (!payloadsEqual(latestLocal, nextLocal)) applyCloudPayload(nextLocal)
+      if (cloudRef.current.config !== cfg || isStale()) return true
+      if (!payloadsEqual(latestLocal, nextLocal)) { applyCloudPayload(nextLocal); syncAgainRef.current = true }
       return true
     }
 
@@ -1267,6 +1853,8 @@ export default function App() {
 
     if (!localChanged && remoteChanged) {
       if (!payloadsEqual(local, remote)) {
+        // Si el usuario registró algo mientras se descargaba la nube, no se pisa: se reintenta.
+        if (saleCommitRef.current || !payloadsEqual(buildLocalPayload(), local)) { syncAgainRef.current = true; return true }
         applyCloudPayload(remote)
         notify('info', 'Se recibieron cambios de otro dispositivo.')
       }
@@ -1293,14 +1881,16 @@ export default function App() {
     const latestLocal = buildLocalPayload()
     const nextLocal = payloadsEqual(local, latestLocal) ? target : mergeCloudPayloads(local, latestLocal, target)
     await finishSynced(target, pushed.revision)
-    if (cloudRef.current.config !== cfg) return true
-    if (!payloadsEqual(latestLocal, nextLocal)) applyCloudPayload(nextLocal)
+    if (cloudRef.current.config !== cfg || isStale()) return true
+    if (!payloadsEqual(latestLocal, nextLocal)) { applyCloudPayload(nextLocal); syncAgainRef.current = true }
     return true
   }
 
   async function runCloudSync(manual = false): Promise<boolean> {
     if (!hydratedRef.current || !cloudRef.current.config) return true
+    if (restoreLockRef.current) return true
     if (syncRunningRef.current) {
+      // Ya hay una sincronización en curso: se encola otra pasada y esta llamada espera el resultado.
       syncAgainRef.current = true
       if (manual) setCloudStatus((s) => ({ ...s, state: 'syncing', message: '' }))
       return new Promise<boolean>((resolve) => { syncWaitersRef.current.push(resolve) })
@@ -1308,16 +1898,24 @@ export default function App() {
     syncRunningRef.current = true
     if (manual) setCloudStatus((s) => ({ ...s, state: 'syncing', message: '' }))
     let ok = true
+    let failedEpoch = cloudEpochRef.current
     try {
       let rounds = 0
+      let roundEpoch = cloudEpochRef.current
       do {
         syncAgainRef.current = false
+        roundEpoch = cloudEpochRef.current
+        failedEpoch = roundEpoch
+        // Nunca se descarga ni se aplica la nube a mitad de una venta que aún se está guardando.
+        await waitForSaleCommit()
+        if (!cloudRef.current.config || restoreLockRef.current) { ok = true; break }
         ok = await performCloudSync()
         rounds += 1
-      } while (syncAgainRef.current && rounds < 3 && cloudRef.current.config)
+      } while ((syncAgainRef.current || cloudEpochRef.current !== roundEpoch) && rounds < 6 && cloudRef.current.config && !restoreLockRef.current)
     } catch (error) {
       ok = false
-      if (cloudRef.current.config) {
+      // Si mientras tanto se restauró un respaldo o se cambió de espacio, el error es obsoleto.
+      if (cloudRef.current.config && cloudEpochRef.current === failedEpoch) {
         const message = error instanceof Error && error.message ? error.message : 'No se pudo sincronizar con la base compartida.'
         setCloudStatus((s) => ({ ...s, state: 'error', message, lastSyncedAt: s.lastSyncedAt }))
         if (manual) notify('error', message)
@@ -1325,7 +1923,12 @@ export default function App() {
     } finally {
       syncRunningRef.current = false
       const waiters = syncWaitersRef.current.splice(0)
-      for (const resolve of waiters) resolve(ok)
+      if (waiters.length > 0 && cloudRef.current.config && !restoreLockRef.current) {
+        // Quedaron llamadas esperando (p. ej. se alcanzó el límite de pasadas): se ejecuta otra ronda.
+        void runCloudSync(false).then((result) => { for (const resolve of waiters) resolve(result) })
+      } else {
+        for (const resolve of waiters) resolve(ok)
+      }
     }
     return ok
   }
@@ -1351,6 +1954,8 @@ export default function App() {
     void withCloudAction(async () => {
       const config = normalizeCloudConfig({ url: cloudFormUrl, anonKey: cloudFormKey, roomId: generateRoomId(), roomKey: generateRoomKey() })
       if (!config) throw new Error('Escribe la URL del proyecto y la clave anon public de Supabase.')
+      cloudEpochRef.current += 1
+      forceCloudOverwriteRef.current = null
       const local = buildLocalPayload()
       const pushed = await cloudPush(config, local, 0)
       if (!pushed.ok) throw new Error('Ese espacio ya existe en la nube. Intenta crear uno nuevo.')
@@ -1366,6 +1971,8 @@ export default function App() {
   }
 
   async function adoptSharedSpace(config: CloudConfig, pulled: CloudPullResult) {
+    cloudEpochRef.current += 1
+    forceCloudOverwriteRef.current = null
     await Promise.all([saveCloudConfig(config), saveCloudBase(pulled.payload, pulled.revision)])
     cloudRef.current = { config, base: pulled.payload, revision: pulled.revision }
     setCloudConfig(config)
@@ -1418,6 +2025,8 @@ export default function App() {
     const { config, pulled } = pendingCloudJoin
     setPendingCloudJoin(null)
     void withCloudAction(async () => {
+      cloudEpochRef.current += 1
+      forceCloudOverwriteRef.current = null
       const local = buildLocalPayload()
       let target = mergeCloudPayloads(emptyCloudPayload(), local, pulled.payload)
       let baseRemote = pulled.payload
@@ -1447,6 +2056,8 @@ export default function App() {
 
   function disconnectCloud() {
     void withCloudAction(async () => {
+      cloudEpochRef.current += 1
+      forceCloudOverwriteRef.current = null
       await Promise.all([saveCloudConfig(null), saveCloudBase(null, 0)])
       cloudRef.current = { config: null, base: null, revision: 0 }
       setCloudConfig(null)
@@ -1610,14 +2221,14 @@ export default function App() {
         setProductForm((f) => f.supplier === prevSup.name ? { ...f, supplier: name } : f)
         setPurchaseForm((f) => f.supplier === prevSup.name ? { ...f, supplier: name } : f)
       }
-      pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: proveedor', ref: name, amount: 0, text: `Proveedor actualizado: ${name}` })
+      pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: proveedor', ref: name, amount: 0, text: `Proveedor actualizado: ${name}` })
       setNewSupplier({ name: '', visitDays: '' })
       setEditingSupplierId(null)
       setShowSupplierForm(false)
       notify('success', `Proveedor actualizado: ${name}`)
     } else {
-      setSuppliers((prev) => [...prev, { id: `sup-${Date.now()}`, ...data }])
-      pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: proveedor', ref: name, amount: 0, text: `Proveedor registrado: ${name}` })
+      setSuppliers((prev) => [...prev, { id: makeId('sup'), ...data }])
+      pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: proveedor', ref: name, amount: 0, text: `Proveedor registrado: ${name}` })
       setNewSupplier({ name: '', visitDays: '' })
       setShowSupplierForm(false)
       notify('success', `Proveedor registrado: ${name}`)
@@ -1647,7 +2258,7 @@ export default function App() {
     const fullyPaid = remaining <= 0
     setSales((prev) => prev.map((s) => s.id === saleId ? { ...s, paidAmount: fullyPaid ? s.total : nextPaid, paid: fullyPaid } : s))
     const now = new Date().toTimeString().slice(0, 5)
-    pushActivity({ id: `ac-${Date.now()}-${saleId}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: pago fiado', ref: sale.folio, amount: rounded, text: fullyPaid ? `Liquidación de ${sale.customerName || 'cliente'} - ${sale.folio} ${mxn(rounded)}` : `Abono de ${sale.customerName || 'cliente'} - ${sale.folio} ${mxn(rounded)} (restan ${mxn(remaining)})` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: pago fiado', ref: sale.folio, amount: rounded, text: fullyPaid ? `Liquidación de ${sale.customerName || 'cliente'} - ${sale.folio} ${mxn(rounded)}` : `Abono de ${sale.customerName || 'cliente'} - ${sale.folio} ${mxn(rounded)} (restan ${mxn(remaining)})` })
     setAbonoSaleId(null)
     setAbonoAmount('')
     notify('success', fullyPaid ? `Venta ${sale.folio} liquidada — ${mxn(sale.total)}` : `Abono aplicado a ${sale.folio} — ${mxn(rounded)} (restan ${mxn(remaining)})`)
@@ -1669,7 +2280,7 @@ export default function App() {
     for (const t of targets) {
       const pending = salePending(t)
       totalAmount += pending
-      pushActivity({ id: `ac-${Date.now()}-liq-${t.id}`, date: TODAY, time: now, type: 'registro', detail: 'Registro: pago fiado', ref: t.folio, amount: pending, text: `Liquidación de ${t.customerName || 'cliente'} - ${t.folio} ${mxn(pending)}` })
+      pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: pago fiado', ref: t.folio, amount: pending, text: `Liquidación de ${t.customerName || 'cliente'} - ${t.folio} ${mxn(pending)}` })
     }
     setSales((prev) => prev.map((s) => targets.some((t) => t.id === s.id) ? { ...s, paid: true, paidAmount: s.total } : s))
     setAbonoSaleId(null)
@@ -1681,7 +2292,7 @@ export default function App() {
     const name = newPersonName.trim()
     if (!name) { notify('warning', 'Escribe el nombre de la persona.'); return }
     if (persons.some((p) => p.name.trim().toLowerCase() === name.toLowerCase())) { notify('warning', `La persona "${name}" ya existe.`); return }
-    const id = `per-${Date.now()}`
+    const id = makeId('per')
     setPersons((prev) => [...prev, { id, name }])
     if (selectAfter) setSelectedPersonId(id)
     setNewPersonName('')
@@ -1689,15 +2300,22 @@ export default function App() {
   }
 
   function savePrinterSettings() {
-    const name = printerDraft.name.trim()
-    if (!name) { notify('warning', 'Escribe el nombre o IP de la impresora.'); return }
+    const name = printerDraft.name.trim() || AUTO_DEFAULT_PRINTER_NAME
     if (!printerDraft.template.trim()) { notify('warning', 'El formato del ticket no puede estar vacío.'); return }
     const copies = Math.min(5, Math.max(1, Math.round(Number(printerDraft.copies) || 1)))
     const ivaRate = Number.isFinite(Number(printerDraft.ivaRate)) ? Math.max(0, Math.min(100, round2(Number(printerDraft.ivaRate)))) : 16
-    const next: PrinterSettings = { ...printerDraft, name, copies, ivaRate }
-    setPrinter(next)
-    setPrinterDraft(next)
-    notify('success', `Configuración guardada — impresora "${name}", ${next.width} mm, IVA ${ivaRate}%, ${copies} copia(s).`)
+    const candidate = normalizePrinterSettings({ ...printerDraft, name, copies, ivaRate })
+    const synced = withoutPrinterDevice(candidate)
+    const device = desktopApi ? (printerDraft.deviceName || '') : ''
+    const savedSettings: PrinterSettings = device ? { ...synced, deviceName: device } : synced
+    setPrinter(synced)
+    setPrinterDraft(savedSettings)
+    setIvaCustomMode(false)
+    setPrinterDeviceName(device)
+    printerDeviceNameRef.current = device
+    void saveLocalPrinterDeviceName(device).catch(reportStorageError)
+    const chosen = device ? (printers.find((p) => p.name === device)?.displayName || device) : (desktopApi ? AUTO_DEFAULT_PRINTER_NAME : name)
+    notify('success', `Configuración guardada — impresora "${chosen}", ${savedSettings.width} mm, IVA ${ivaRate}%, ${copies} copia(s).`)
   }
 
   function resetTicketTemplate() {
@@ -1718,7 +2336,7 @@ export default function App() {
     if (!printerDraft.template.trim()) { notify('warning', 'El formato del ticket está vacío.'); return }
     if (TICKET_PRESETS.some((p) => p.name.toLowerCase() === name.toLowerCase())) { notify('warning', 'Ese nombre ya existe entre los formatos incluidos.'); return }
     const existing = customTemplates.find((t) => t.name.toLowerCase() === name.toLowerCase())
-    const id = existing ? existing.id : `tpl-${Date.now()}`
+    const id = existing ? existing.id : makeId('tpl')
     const item: TicketTemplate = { id, name, html: printerDraft.template }
     setCustomTemplates((prev) => existing ? prev.map((t) => t.id === existing.id ? item : t) : [...prev, item])
     setPrinterDraft((d) => ({ ...d, season: id }))
@@ -1771,10 +2389,7 @@ export default function App() {
 
   function exportBackup() {
     try {
-      const backup = buildBackup(
-        { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories },
-        { printer, ticketTemplates: customTemplates },
-      )
+      const backup = buildCurrentBackup()
       const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' })
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
@@ -1810,18 +2425,73 @@ export default function App() {
   }
 
   async function confirmRestore() {
-    if (!pendingRestore) return
+    if (!pendingRestore || backupBusy) return
+    const backup = pendingRestore.backup
+    const fileName = pendingRestore.fileName
     setBackupBusy(true)
+    restoreLockRef.current = true
+    // Invalida cualquier sincronización que ya estuviera en vuelo: sus resultados se descartan
+    // para que no sobrescriban el respaldo recién restaurado.
+    cloudEpochRef.current += 1
+    let handoffToCloud = false
     try {
-      await restoreDatabase(pendingRestore.backup)
+      // Si hay una venta guardándose, se espera a que termine para incluirla en el respaldo de seguridad.
+      await waitForSaleCommit()
+      // Respaldo de seguridad silencioso del estado actual antes de reemplazarlo. Se guarda
+      // directamente (sin colarse en la cola del respaldo automático) para que siempre refleje
+      // el estado justo antes de restaurar, aunque haya otro respaldo en curso.
+      if (autoBackupTimerRef.current != null) {
+        window.clearTimeout(autoBackupTimerRef.current)
+        autoBackupTimerRef.current = null
+      }
+      try {
+        const safetyBackup = buildCurrentBackup()
+        if (desktopApi) await desktopApi.saveAutoBackup(JSON.stringify(safetyBackup))
+        else await saveInternalAutoBackup(safetyBackup)
+      } catch { /* el respaldo manual sigue disponible */ }
+      await restoreDatabase(backup)
       const snapshot = await loadDatabase()
       applySnapshot(snapshot)
-      setPendingRestore(null)
+      if (draftSaveTimerRef.current != null) {
+        window.clearTimeout(draftSaveTimerRef.current)
+        draftSaveTimerRef.current = null
+      }
+      setCart([])
+      setPendingDraft(null)
+      setDraftRecoveredAt(null)
+      setCashReceived('')
+      setPayRef('')
+      setSelectedPersonId('')
+      setMixedPays(defaultMixedPays())
       setStorageError('')
-      notify('success', `Respaldo restaurado: ${snapshot.products.length} producto(s), ${snapshot.sales.length} venta(s), ${snapshot.purchases.length} compra(s).`)
+      const restoredPrinter = withoutPrinterDevice(normalizePrinterSettings(snapshot.meta.printer ?? DEFAULT_PRINTER))
+      const restoredPayload = createCloudPayload(
+        {
+          products: snapshot.products, sales: snapshot.sales, purchases: snapshot.purchases, cuts: snapshot.cuts,
+          activity: snapshot.activity, persons: snapshot.persons, combos: snapshot.combos, suppliers: snapshot.suppliers,
+          categories: snapshot.categories,
+        },
+        { printer: restoredPrinter, ticketTemplates: snapshot.meta.ticketTemplates },
+      )
+      const cfg = cloudRef.current.config
+      if (cfg) {
+        forceCloudOverwriteRef.current = { config: cfg, base: restoredPayload }
+        setCloudStatus({ state: 'syncing', message: '', lastSyncedAt: null })
+        handoffToCloud = true
+        window.setTimeout(() => {
+          restoreLockRef.current = false
+          if (cloudRef.current.config) void runCloudSync(true)
+        }, 80)
+      } else {
+        forceCloudOverwriteRef.current = null
+      }
+      setPendingRestore(null)
+      notify('success', `${fileName} restaurado: ${snapshot.products.length} producto(s), ${snapshot.sales.length} venta(s), ${snapshot.purchases.length} compra(s).${cfg ? ' Se está actualizando la copia en la nube.' : ''}`)
     } catch (error) {
+      if (handoffToCloud) forceCloudOverwriteRef.current = null
       notify('error', `No se pudo restaurar el respaldo: ${storageErrorMessage(error)}`)
     } finally {
+      if (!handoffToCloud) restoreLockRef.current = false
       setBackupBusy(false)
     }
   }
@@ -1840,8 +2510,6 @@ export default function App() {
 
   function reprintSale(sale: Sale) {
     setTicketPreview(sale)
-    notify('info', `Reimprimir ticket ${sale.folio} — formato aplicado (${printer.width} mm, ${printer.copies} copia(s)).`)
-    pushActivity({ id: `ac-${Date.now()}`, date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: reimpresión', ref: sale.folio, amount: sale.total, text: `Ticket ${sale.folio} reenviado a impresión` })
   }
 
   useEffect(() => {
@@ -1859,6 +2527,8 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (active !== 'pos') return
+      // Con un diálogo abierto (respaldo, borrador, ticket, configuración) los atajos del POS no aplican.
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
       // Atajos de Registro: F2 enfoca el escáner, Ctrl+P cobra e imprime
       if (e.key === 'F2') { e.preventDefault(); scanInputRef.current?.focus(); scanInputRef.current?.select(); return }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') { e.preventDefault(); finalizeSaleRef.current(true); return }
@@ -2015,16 +2685,6 @@ export default function App() {
             {nav('caja', 'point_of_sale', 'Cortes')}
           </nav>
         </div>
-        <div className="p-gutter-md flex flex-col gap-gutter-xs border-t border-outline-variant">
-          <a href={`${import.meta.env.BASE_URL}descargar.html`} className="flex items-center gap-gutter-sm px-gutter-sm py-gutter-sm rounded text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors">
-            <span className="material-symbols-outlined text-title-lg" aria-hidden="true">download</span>
-            <span className="font-label text-label-lg">Descargar app</span>
-          </a>
-          <a href="https://github.com/LiaLissS/garpoz-app" target="_blank" rel="noreferrer" className="flex items-center gap-gutter-sm px-gutter-sm py-gutter-sm rounded text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors">
-            <span className="material-symbols-outlined text-title-lg" aria-hidden="true">code</span>
-            <span className="font-label text-label-lg">Código en GitHub</span>
-          </a>
-        </div>
       </aside>
 
       <div className="lg:ml-60 flex min-w-0 flex-col min-h-screen">
@@ -2117,7 +2777,7 @@ export default function App() {
                   <button type="button" onClick={handleMakeCut} disabled={cutExistsToday} className={`inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded-md font-title text-title-lg transition-opacity ${cutExistsToday ? 'bg-surface-container text-on-surface-variant cursor-not-allowed' : 'bg-warning text-on-primary hover:opacity-90'}`}>
                     <span className="material-symbols-outlined text-headline-md" aria-hidden="true">point_of_sale</span><span>{cutExistsToday ? 'Corte realizado' : 'Hacer corte'}</span>
                   </button>
-                  <button type="button" onClick={() => { setActive('productos'); setShowProductForm(true) }} className="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded-md bg-primary text-on-primary font-title text-title-lg hover:bg-primary-container transition-colors">
+                  <button type="button" onClick={() => { setActive('productos'); openNewProduct() }} className="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded-md bg-primary text-on-primary font-title text-title-lg hover:bg-primary-container transition-colors">
                     <span className="material-symbols-outlined text-headline-md" aria-hidden="true">add_box</span><span>Nuevo producto</span>
                   </button>
                   <button type="button" onClick={() => { setActive('productos'); setInvTab('compras'); setShowPurchaseForm(true) }} className="inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded-md bg-surface-container-lowest border border-outline-variant text-on-surface font-title text-title-lg hover:bg-surface-container-low transition-colors">
@@ -2221,6 +2881,15 @@ export default function App() {
 
           {active === 'pos' && (
             <section className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-md items-start">
+              {draftRecoveredAt && (
+                <div className="lg:col-span-12 flex flex-wrap items-center justify-between gap-gutter-sm px-gutter-md py-gutter-sm rounded-md border border-outline-variant bg-info-container text-on-info-container font-body text-body-sm">
+                  <span className="inline-flex items-center gap-gutter-xs">
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">history</span>
+                    <span>Se recuperó una venta en curso guardada antes del cierre inesperado ({formatClock(draftRecoveredAt)}). Revisa el carrito y cobra cuando esté listo.</span>
+                  </span>
+                  <button type="button" onClick={() => setDraftRecoveredAt(null)} className="px-gutter-sm py-gutter-xs rounded border border-current font-label text-label-sm">Entendido</button>
+                </div>
+              )}
               <div className="lg:col-span-8 flex flex-col gap-gutter-md">
                 <div className="p-gutter-md rounded-md bg-surface-container-lowest border border-outline-variant flex flex-col gap-gutter-sm">
                   <div className="flex flex-wrap items-end gap-gutter-sm">
@@ -2424,11 +3093,11 @@ export default function App() {
                   )}
 
                   <div className="flex flex-col gap-gutter-sm pt-gutter-sm border-t border-outline-variant">
-                    <button type="button" onClick={() => finalizeSale(false)} className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded bg-success text-on-success font-label text-title-md hover:opacity-90 transition-opacity">
+                    <button type="button" onClick={() => finalizeSale(false)} disabled={finalizingSale} className={`w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded bg-success text-on-success font-label text-title-md transition-opacity ${finalizingSale ? 'opacity-60 cursor-wait' : 'hover:opacity-90'}`}>
                       <span className="material-symbols-outlined text-title-lg" aria-hidden="true">payments</span>
-                      <span>Cobrar</span>
+                      <span>{finalizingSale ? 'Registrando…' : 'Cobrar'}</span>
                     </button>
-                    <button type="button" onClick={() => finalizeSale(true)} className="w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:bg-primary-container transition-colors">
+                    <button type="button" onClick={() => finalizeSale(true)} disabled={finalizingSale} className={`w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg transition-colors ${finalizingSale ? 'opacity-60 cursor-wait' : 'hover:bg-primary-container'}`}>
                       <span className="material-symbols-outlined text-title-lg" aria-hidden="true">print</span>
                       <span>Cobrar e imprimir ticket (Ctrl+P)</span>
                     </button>
@@ -2616,7 +3285,7 @@ export default function App() {
                     <span className="font-label text-label-md text-on-surface-variant">Valor inventario:</span>
                     <span className="font-mono text-title-md text-primary tabular-nums">{mxn(inventoryValue)}</span>
                   </div>
-                  <button type="button" onClick={() => setShowProductForm(true)} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success text-on-success font-label text-label-lg hover:opacity-90">
+                  <button type="button" onClick={openNewProduct} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success text-on-success font-label text-label-lg hover:opacity-90">
                     <span className="material-symbols-outlined text-title-md" aria-hidden="true">add_circle</span>
                     <span>Nuevo producto</span>
                   </button>
@@ -2701,6 +3370,10 @@ export default function App() {
                           <td className="px-gutter-md py-gutter-sm align-middle">{statusPill(p)}</td>
                           <td className="px-gutter-md py-gutter-sm align-middle">
                             <div className="flex items-center justify-center gap-gutter-xs">
+                              <button type="button" title="Acciones del producto" aria-label={`Acciones de ${p.name}`} aria-haspopup="dialog" onClick={()=>openProductActions(p)} className="inline-flex items-center gap-gutter-xs h-9 px-gutter-sm rounded border border-outline-variant text-on-surface font-label text-label-sm hover:bg-surface-container">
+                                <span className="material-symbols-outlined text-title-md" aria-hidden="true">more_horiz</span>
+                                <span>Acciones</span>
+                              </button>
                               <button type="button" title="Ajustar stock" aria-label={`Ajustar stock de ${p.name}`} onClick={()=>{ setAdjustProductId(p.id); setAdjustMode('ajuste'); setAdjustQty(''); setAdjustReason(''); setAdjustType('aumentar') }} className="inline-flex items-center justify-center w-9 h-9 rounded border border-outline-variant text-on-surface hover:bg-surface-container">
                                 <span className="material-symbols-outlined text-title-md" aria-hidden="true">tune</span>
                               </button>
@@ -2771,8 +3444,13 @@ export default function App() {
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface-variant">{pu.date}</td>
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm">{pu.lines.length}</td>
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-md font-medium">{mxn(pu.total)}</td>
-                            <td className="px-gutter-md py-gutter-sm"><span className="px-gutter-sm py-gutter-xs rounded-full bg-success-container text-on-success-container font-label text-label-sm">{pu.status}</span></td>
-                            <td className="px-gutter-md py-gutter-sm font-label text-label-sm text-on-surface-variant">—</td>
+                            <td className="px-gutter-md py-gutter-sm"><span className={`px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${pu.status === 'cancelada' ? 'bg-error-container text-on-error-container' : 'bg-success-container text-on-success-container'}`}>{pu.status}</span></td>
+                            <td className="px-gutter-md py-gutter-sm">
+                              <button type="button" onClick={()=>setPurchaseToDeleteId(pu.id)} aria-label={`Eliminar compra ${pu.folio}`} className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-error text-error font-label text-label-sm hover:bg-error-container">
+                                <span className="material-symbols-outlined text-label-lg" aria-hidden="true">delete</span>
+                                <span>Eliminar</span>
+                              </button>
+                            </td>
                           </tr>
                         ))}
                         {purchases.filter(pu=>pu.status!=='borrador').length===0 && <tr><td colSpan={7} className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-on-surface-variant">No hay compras.</td></tr>}
@@ -2792,7 +3470,15 @@ export default function App() {
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm">{pu.lines.length}</td>
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-md font-medium">{mxn(pu.total)}</td>
                             <td className="px-gutter-md py-gutter-sm"><span className="px-gutter-sm py-gutter-xs rounded-full bg-warning-container text-on-warning-container font-label text-label-sm">{pu.status}</span></td>
-                            <td className="px-gutter-md py-gutter-sm"><button type="button" onClick={()=>receiveDraft(pu.id)} className="px-gutter-sm py-gutter-xs rounded bg-success text-on-success font-label text-label-sm">Recibir</button></td>
+                            <td className="px-gutter-md py-gutter-sm">
+                              <div className="flex flex-wrap items-center gap-gutter-xs">
+                                <button type="button" onClick={()=>receiveDraft(pu.id)} className="px-gutter-sm py-gutter-xs rounded bg-success text-on-success font-label text-label-sm">Recibir</button>
+                                <button type="button" onClick={()=>setPurchaseToDeleteId(pu.id)} aria-label={`Eliminar borrador ${pu.folio}`} className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-error text-error font-label text-label-sm hover:bg-error-container">
+                                  <span className="material-symbols-outlined text-label-lg" aria-hidden="true">delete</span>
+                                  <span>Eliminar</span>
+                                </button>
+                              </div>
+                            </td>
                           </tr>
                         ))}
                         {purchases.filter(pu=>pu.status==='borrador').length===0 && <tr><td colSpan={7} className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-on-surface-variant">No hay borradores.</td></tr>}
@@ -2838,39 +3524,104 @@ export default function App() {
               </div>
 
               {showProductForm && (
-                <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Nuevo producto" onClick={(e)=>{ if(e.target===e.currentTarget) setShowProductForm(false) }}>
+                <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label={editingProductId ? 'Editar producto' : 'Nuevo producto'} onClick={(e)=>{ if(e.target===e.currentTarget) closeProductForm() }}>
                   <div className="w-full max-w-4xl max-h-[90dvh] overflow-auto rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
                     <div className="flex items-center justify-between gap-gutter-md">
                       <div>
-                        <h3 className="font-title text-title-lg text-on-surface">Nuevo producto</h3>
-                        <p className="font-body text-body-md text-on-surface-variant">Completa los datos para registrar un producto.</p>
+                        <h3 className="font-title text-title-lg text-on-surface">{editingProductId ? 'Editar producto' : 'Nuevo producto'}</h3>
+                        <p className="font-body text-body-md text-on-surface-variant">{editingProductId ? 'Corrige nombre, categoría, marca, precios, unidad o fechas. El proveedor y las existencias se conservan.' : 'Completa los datos para registrar un producto.'}</p>
                       </div>
-                      <button type="button" onClick={()=>setShowProductForm(false)} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
+                      <button type="button" onClick={closeProductForm} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
                         <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
                       </button>
                     </div>
-                    <form onSubmit={(e)=>{ if (handleCreateProduct(e)) { setShowProductForm(false); setInvTab('productos') } }} className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
-                      <Input label="Nombre*" value={productForm.name} onChange={(v) => setProductForm({ ...productForm, name: v })} required />
-                      <Input label="Código de barras" value={productForm.barcode} onChange={(v) => setProductForm({ ...productForm, barcode: v })} />
+                    <form onSubmit={(e)=>{ if (handleSubmitProduct(e)) { closeProductForm(); setInvTab('productos') } }} className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
+                      <div className="flex flex-col gap-gutter-xs">
+                        <Input label="Nombre*" value={productForm.name} onChange={(v) => setProductForm({ ...productForm, name: v })} required />
+                        {duplicateFormName && <p role="status" className="font-body text-body-sm text-warning">Ya existe un producto llamado «{duplicateFormName.name}».</p>}
+                      </div>
+                      <div className="flex flex-col gap-gutter-xs">
+                        <Input label="Código de barras" value={productForm.barcode} onChange={handleProductBarcodeChange} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleProductBarcodeChange(productForm.barcode) } }} />
+                        {duplicateFormBarcode ? (
+                          <p role="status" className="font-body text-body-sm text-error">Código ya registrado en «{duplicateFormBarcode.name}» ({duplicateFormBarcode.barcode}). No se puede repetir.</p>
+                        ) : (
+                          <span className="font-body text-body-sm text-on-surface-variant">Escanea o escribe el código; se avisa al instante si ya existe.</span>
+                        )}
+                      </div>
                       <SuggestInput label="Categoría*" value={productForm.category} onChange={(v) => setProductForm({ ...productForm, category: v })} options={categories} listId="product-category-options" placeholder="Escribe o elige una categoría" required />
-                      <Input label="Marca" value={productForm.brand} onChange={(v) => setProductForm({ ...productForm, brand: v })} />
-                      <SuggestInput label="Proveedor*" value={productForm.supplier} onChange={(v) => setProductForm({ ...productForm, supplier: v })} options={suppliers.map((s) => s.name)} listId="product-supplier-options" placeholder="Escribe o elige un proveedor" required />
+                      <SuggestInput label="Marca" value={productForm.brand} onChange={(v) => setProductForm({ ...productForm, brand: v })} options={brandOptions} listId="product-brand-options" placeholder={brandOptions.length > 0 ? 'Elige una marca o escribe una nueva' : 'Ej. Ruffles, Bimbo, Coca-Cola'} />
+                      {editingProductId ? (
+                        <label className="flex flex-col gap-gutter-xs">
+                          <span className="font-label text-label-sm text-on-surface-variant">Proveedor (se conserva)</span>
+                          <span className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container text-body-md text-on-surface-variant flex items-center gap-gutter-xs min-h-[42px]">
+                            <span className="material-symbols-outlined text-title-md" aria-hidden="true">lock</span>
+                            <span>{productForm.supplier || '—'}</span>
+                          </span>
+                        </label>
+                      ) : (
+                        <SuggestInput label="Proveedor*" value={productForm.supplier} onChange={(v) => setProductForm({ ...productForm, supplier: v })} options={suppliers.map((s) => s.name)} listId="product-supplier-options" placeholder="Escribe o elige un proveedor" required />
+                      )}
                       <Select label="Unidad*" value={productForm.unit} onChange={(v) => setProductForm({ ...productForm, unit: v })} options={UNITS} required />
                       <Input label="Precio venta*" type="number" value={productForm.salePrice} onChange={(v) => setProductForm({ ...productForm, salePrice: v })} required />
                       <Input label="Costo" type="number" value={productForm.cost} onChange={(v) => setProductForm({ ...productForm, cost: v })} />
-                      <Input label="Existencias" type="number" value={productForm.stock} onChange={(v) => setProductForm({ ...productForm, stock: v })} />
+                      {editingProductId ? (
+                        <label className="flex flex-col gap-gutter-xs">
+                          <span className="font-label text-label-sm text-on-surface-variant">Existencias (se conservan)</span>
+                          <span className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container font-mono text-mono-md text-on-surface-variant flex items-center min-h-[42px]">{productForm.stock} {productForm.unit === 'g' || productForm.unit === 'kg' ? 'g/kg' : productForm.unit === 'ml' || productForm.unit === 'litro' ? 'ml/L' : ''}</span>
+                        </label>
+                      ) : (
+                        <Input label="Existencias" type="number" value={productForm.stock} onChange={(v) => setProductForm({ ...productForm, stock: v })} />
+                      )}
                       <Input label="Stock mínimo*" type="number" value={productForm.minStock} onChange={(v) => setProductForm({ ...productForm, minStock: v })} required />
                       <Input label="Fecha de compra" type="date" value={productForm.purchaseDate} onChange={(v) => setProductForm({ ...productForm, purchaseDate: v })} />
                       <Input label="Caducidad" type="date" value={productForm.expiryDate} onChange={(v) => setProductForm({ ...productForm, expiryDate: v })} />
-                      <p className="md:col-span-3 font-body text-body-sm text-on-surface-variant">Si escribes una categoría o un proveedor que aún no existe, se registra automáticamente.</p>
+                      <p className="md:col-span-3 font-body text-body-sm text-on-surface-variant">{editingProductId ? 'El proveedor, las existencias y el estado del producto no cambian al editar esta información. Para existencias usa Ajustar stock o Registrar entrada.' : 'Si escribes una categoría o un proveedor que aún no existe, se registra automáticamente. La marca se agrega a la lista de marcas conocidas.'}</p>
                       <div className="md:col-span-3 flex justify-end gap-gutter-sm">
-                        <button type="button" onClick={()=>setShowProductForm(false)} className="px-gutter-lg py-gutter-sm rounded border border-outline-variant font-label text-label-lg">Cancelar</button>
-                        <button type="submit" className="px-gutter-lg py-gutter-sm rounded bg-success text-on-success font-label text-label-lg">Guardar producto</button>
+                        <button type="button" onClick={closeProductForm} className="px-gutter-lg py-gutter-sm rounded border border-outline-variant font-label text-label-lg">Cancelar</button>
+                        <button type="submit" className="px-gutter-lg py-gutter-sm rounded bg-success text-on-success font-label text-label-lg">{editingProductId ? 'Guardar cambios' : 'Guardar producto'}</button>
                       </div>
                     </form>
                   </div>
                 </div>
               )}
+
+              {actionProductId && (() => {
+                const p = products.find((x) => x.id === actionProductId)
+                if (!p) return null
+                return (
+                  <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label={`Acciones de ${p.name}`} onClick={(e)=>{ if(e.target===e.currentTarget) setActionProductId(null) }}>
+                    <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+                      <div className="flex items-start justify-between gap-gutter-sm">
+                        <div>
+                          <h3 className="font-title text-title-lg text-on-surface">Acciones</h3>
+                          <p className="font-body text-body-md text-on-surface-variant">{p.name}</p>
+                        </div>
+                        <button type="button" onClick={() => setActionProductId(null)} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
+                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
+                        </button>
+                      </div>
+                      <p className="font-body text-body-sm text-on-surface-variant">Proveedor: <span className="text-on-surface">{p.supplier || '—'}</span> · Existencias: <span className="font-mono text-on-surface">{p.stock}</span>. El proveedor y las existencias no se modifican aquí.</p>
+                      <div className="p-gutter-md rounded border border-outline-variant bg-surface-container-low flex flex-col gap-gutter-sm">
+                        <p className="font-label text-label-md text-on-surface">Cambio rápido de precio y costo</p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm">
+                          <Input label="Precio de venta*" type="number" value={quickPrice} onChange={setQuickPrice} />
+                          <Input label="Costo" type="number" value={quickCost} onChange={setQuickCost} />
+                        </div>
+                        <div className="flex justify-end">
+                          <button type="button" onClick={saveQuickPriceCost} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:opacity-90">Guardar precio y costo</button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+                        <button type="button" onClick={() => openEditProduct(p)} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95">
+                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">edit</span>
+                          <span>Editar información del producto</span>
+                        </button>
+                        <button type="button" onClick={() => setActionProductId(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })()}
 
               {adjustProductId && (() => { const p = products.find(x=>x.id===adjustProductId); if(!p) return null; const qty = Number(adjustQty||0); const next = adjustType==='aumentar' ? p.stock + qty : adjustType==='disminuir' ? p.stock - qty : qty; return (
                 <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true">
@@ -2950,8 +3701,12 @@ export default function App() {
                       </div>
                       <div className="grid grid-cols-1 md:grid-cols-4 gap-gutter-sm">
                         <Input label="Nombre*" value={purchaseNewProduct.name} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, name: v })} required />
-                        <Input label="Código de barras" value={purchaseNewProduct.barcode} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, barcode: v })} />
+                        <div className="flex flex-col gap-gutter-xs">
+                          <Input label="Código de barras" value={purchaseNewProduct.barcode} onChange={handlePurchaseNewBarcodeChange} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handlePurchaseNewBarcodeChange(purchaseNewProduct.barcode) } }} />
+                          {duplicatePurchaseBarcode && <p role="status" className="font-body text-body-sm text-error">Código ya registrado en «{duplicatePurchaseBarcode.name}». Usa el producto existente o cambia el código.</p>}
+                        </div>
                         <SuggestInput label="Categoría*" value={purchaseNewProduct.category} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, category: v })} options={categories} listId="purchase-new-category-options" placeholder="Escribe o elige una categoría" required />
+                        <SuggestInput label="Marca" value={purchaseNewProduct.brand} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, brand: v })} options={brandOptions} listId="purchase-new-brand-options" placeholder={brandOptions.length > 0 ? 'Elige una marca o escribe una nueva' : 'Ej. Ruffles, Bimbo'} />
                         <SuggestInput label="Proveedor*" value={purchaseNewProduct.supplier || purchaseForm.supplier} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, supplier: v })} options={suppliers.map((s) => s.name)} listId="purchase-new-supplier-options" placeholder="Escribe o elige un proveedor" required />
                         <Input label="Precio venta*" type="number" value={purchaseNewProduct.salePrice} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, salePrice: v })} required />
                         <Input label="Costo unitario*" type="number" value={purchaseNewProduct.cost} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, cost: v })} required />
@@ -3040,7 +3795,7 @@ export default function App() {
                   <div className="flex items-center justify-between gap-gutter-md">
                     <div>
                       <h3 className="font-title text-title-lg text-on-surface">Ticket {ticketPreview.folio}</h3>
-                      <p className="font-body text-body-sm text-on-surface-variant">Impresora: {printer.name} · {printer.width} mm · {printer.copies} copia(s) · IVA {printer.ivaRate}%</p>
+                      <p className="font-body text-body-sm text-on-surface-variant">Impresora: {printerDeviceName || printer.name} · {printer.width} mm · {printer.copies} copia(s) · IVA {printer.ivaRate}%{ticketPreview.status === 'cancelada' ? ' · Venta cancelada' : ''}</p>
                     </div>
                     <button type="button" onClick={()=>setTicketPreview(null)} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
                       <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
@@ -3049,8 +3804,15 @@ export default function App() {
                   <div className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-sm flex justify-center overflow-auto">
                     <iframe title={`Vista previa ticket ${ticketPreview.folio}`} srcDoc={html} className="bg-white border border-dashed border-outline-variant rounded" style={{ width: printer.width === '80' ? 320 : 240, height: printer.width === '80' ? 700 : 760, maxWidth: '100%' }} />
                   </div>
-                  <div className="flex justify-end">
-                    <button type="button" onClick={()=>setTicketPreview(null)} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md">Cerrar</button>
+                  <div className="flex flex-wrap items-center justify-end gap-gutter-sm">
+                    <button type="button" onClick={()=>setTicketPreview(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md hover:bg-surface-container">Cerrar</button>
+                    {desktopApi && (
+                      <button type="button" disabled={printingBusy} onClick={() => { if (ticketPreview) void printSaleTicket(ticketPreview, { reprint: true, forceDialog: true }) }} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md hover:bg-surface-container disabled:opacity-50">Elegir impresora…</button>
+                    )}
+                    <button type="button" disabled={printingBusy} onClick={() => { if (ticketPreview) void printSaleTicket(ticketPreview, { reprint: true }) }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container disabled:opacity-50">
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">print</span>
+                      <span>{printingBusy ? 'Imprimiendo…' : 'Imprimir ticket'}</span>
+                    </button>
                   </div>
                 </div>
               </div>
@@ -3102,11 +3864,11 @@ export default function App() {
                   </article>
                 </div>
                 <div className="overflow-x-auto rounded-md border border-outline-variant bg-surface-container-lowest">
-                  <table className="w-full text-left border-collapse min-w-[900px]">
-                    <thead className="bg-surface-container-low border-b border-outline-variant"><tr>{['Folio', 'Fecha', 'Tickets', 'Efectivo', 'Tarjeta', 'Transferencia', 'Por pagar', 'Total'].map((h) => <th key={h} className="px-gutter-md py-gutter-sm font-label text-label-md text-on-surface-variant">{h}</th>)}</tr></thead>
+                  <table className="w-full text-left border-collapse min-w-[980px]">
+                    <thead className="bg-surface-container-low border-b border-outline-variant"><tr>{['Folio', 'Fecha', 'Tickets', 'Efectivo', 'Tarjeta', 'Transferencia', 'Por pagar', 'Total', 'Acción'].map((h) => <th key={h} className="px-gutter-md py-gutter-sm font-label text-label-md text-on-surface-variant">{h}</th>)}</tr></thead>
                     <tbody className="divide-y divide-outline-variant">
-                      {cuts.map((c) => (<tr key={c.id} className="hover:bg-surface-container-low"><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-primary">{c.folio}</td><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface-variant">{c.date} {c.time}</td><td className="px-gutter-md py-gutter-sm font-mono">{c.tickets}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.cash)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.card)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.transfer)}</td><td className="px-gutter-md py-gutter-sm font-mono text-warning">{mxn(c.pending || 0)}</td><td className="px-gutter-md py-gutter-sm font-mono font-medium">{mxn(c.totalSales)}</td></tr>))}
-                      {cuts.length === 0 && <tr><td colSpan={8} className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-on-surface-variant">Aún no hay cortes registrados.</td></tr>}
+                      {cuts.map((c) => (<tr key={c.id} className="hover:bg-surface-container-low"><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-primary">{c.folio}</td><td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface-variant">{c.date} {c.time}</td><td className="px-gutter-md py-gutter-sm font-mono">{c.tickets}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.cash)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.card)}</td><td className="px-gutter-md py-gutter-sm font-mono">{mxn(c.transfer)}</td><td className="px-gutter-md py-gutter-sm font-mono text-warning">{mxn(c.pending || 0)}</td><td className="px-gutter-md py-gutter-sm font-mono font-medium">{mxn(c.totalSales)}</td><td className="px-gutter-md py-gutter-sm"><button type="button" onClick={() => requestDeleteCut(c.id)} aria-label={`Eliminar corte ${c.folio}`} className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-error text-error font-label text-label-sm hover:bg-error-container"><span className="material-symbols-outlined text-label-lg" aria-hidden="true">delete</span><span>Eliminar</span></button></td></tr>))}
+                      {cuts.length === 0 && <tr><td colSpan={9} className="px-gutter-md py-gutter-lg text-center font-body text-body-md text-on-surface-variant">Aún no hay cortes registrados.</td></tr>}
                     </tbody>
                   </table>
                 </div>
@@ -3226,10 +3988,12 @@ export default function App() {
           })()}
 
 {active === 'configuracion' && (() => {
-            const printerDirty = JSON.stringify(printerDraft) !== JSON.stringify(printer)
+            const printerDirty = printerSettingsKey(withoutPrinterDevice(printerDraft)) !== printerSettingsKey(printer) || (desktopApi ? (printerDraft.deviceName || '') !== printerDeviceName : false)
             const previewCopies = Math.min(5, Math.max(1, Math.round(Number(printerDraft.copies) || 1)))
             const previewData = sampleTicketData(printerDraft.ivaRate)
             const previewHtml = renderTicketHtml(printerDraft.template, previewData, printerDraft)
+            const ivaIsPreset = IVA_TYPES.some((t) => t.rate === Number(printerDraft.ivaRate))
+            const ivaSelectValue = !ivaCustomMode && ivaIsPreset ? String(Number(printerDraft.ivaRate)) : 'otro'
             // El iframe usa el ancho real del papel (58 mm ≈ 219 px, 80 mm ≈ 302 px) y se escala
             // para mostrar el ticket completo en un espacio compacto.
             const previewNaturalH = previewMeasured.width === printerDraft.width ? previewMeasured.height : 0
@@ -3261,10 +4025,54 @@ export default function App() {
                 <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_auto] gap-gutter-lg items-start">
                   <div className="flex flex-col gap-gutter-md">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm">
-                      <label className="flex flex-col gap-gutter-xs">
-                        <span className="font-label text-label-sm text-on-surface-variant">Nombre o IP de la impresora*</span>
-                        <input value={printerDraft.name} onChange={(e) => setPrinterDraft((d) => ({ ...d, name: e.target.value }))} placeholder="Ej. POS-58 o 192.168.1.50" className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
-                      </label>
+                      {desktopApi ? (
+                        <div className="sm:col-span-2 flex flex-col gap-gutter-xs">
+                          <label className="flex flex-col gap-gutter-xs">
+                            <span className="font-label text-label-sm text-on-surface-variant">Impresora instalada en este equipo (Windows)</span>
+                            <select
+                              value={printerDraft.deviceName || ''}
+                              onChange={(e) => {
+                                const device = e.target.value
+                                const chosen = printers.find((p) => p.name === device)
+                                setPrinterDraft((d) => ({
+                                  ...d,
+                                  deviceName: device || undefined,
+                                  name: chosen ? (chosen.displayName || chosen.name) : AUTO_DEFAULT_PRINTER_NAME,
+                                }))
+                              }}
+                              className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface"
+                            >
+                              <option value="">{AUTO_DEFAULT_PRINTER_NAME}</option>
+                              {printers.map((p) => (
+                                <option key={p.name} value={p.name}>{p.displayName || p.name}{p.isDefault ? ' — predeterminada' : ''}</option>
+                              ))}
+                              {printerDraft.deviceName && !printers.some((p) => p.name === printerDraft.deviceName) && (
+                                <option value={printerDraft.deviceName}>{printerDraft.deviceName} (no disponible)</option>
+                              )}
+                            </select>
+                          </label>
+                          <div className="flex flex-wrap items-center gap-gutter-xs">
+                            <button type="button" onClick={() => void refreshPrinters(true)} disabled={printersBusy} className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-sm hover:bg-surface-container disabled:opacity-50">
+                              <span className="material-symbols-outlined text-label-lg" aria-hidden="true">refresh</span>
+                              <span>{printersBusy ? 'Buscando…' : 'Actualizar impresoras'}</span>
+                            </button>
+                            <button type="button" onClick={() => void printTestTicket()} disabled={printingBusy} className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-primary text-primary font-label text-label-sm hover:bg-primary-95 disabled:opacity-50">
+                              <span className="material-symbols-outlined text-label-lg" aria-hidden="true">print</span>
+                              <span>{printingBusy ? 'Imprimiendo…' : 'Imprimir prueba'}</span>
+                            </button>
+                            <span role="status" className="font-body text-body-sm text-on-surface-variant">
+                              {printersError ? <span className="text-error">{printersError}</span> : printers.length > 0 ? `${printers.length} impresora(s) detectada(s).` : 'Sin impresoras detectadas.'}
+                            </span>
+                          </div>
+                          <p className="font-body text-body-sm text-on-surface-variant">Los tickets se envían siempre a esta impresora al cobrar o reimprimir. La elección se guarda solo en este equipo; si se desconecta, GarPoz usa la impresora predeterminada de Windows.</p>
+                        </div>
+                      ) : (
+                        <label className="flex flex-col gap-gutter-xs sm:col-span-2">
+                          <span className="font-label text-label-sm text-on-surface-variant">Nombre de la impresora (referencia)</span>
+                          <input value={printerDraft.name} onChange={(e) => setPrinterDraft((d) => ({ ...d, name: e.target.value }))} placeholder="Ej. POS-58" className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+                          <span className="font-body text-body-sm text-on-surface-variant">En el navegador, cada ticket abre el diálogo de impresión para que elijas la impresora instalada. Para impresión directa sin diálogo usa la app de Windows.</span>
+                        </label>
+                      )}
                       <label className="flex flex-col gap-gutter-xs">
                         <span className="font-label text-label-sm text-on-surface-variant">Ancho de papel</span>
                         <select value={printerDraft.width} onChange={(e) => setPrinterDraft((d) => ({ ...d, width: e.target.value as '58' | '80' }))} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface">
@@ -3276,7 +4084,7 @@ export default function App() {
                         <span className="font-label text-label-sm text-on-surface-variant">Copias por ticket</span>
                         <input type="number" min={1} max={5} value={printerDraft.copies} onChange={(e) => setPrinterDraft((d) => ({ ...d, copies: Number(e.target.value) }))} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
                       </label>
-                      <label className="flex items-center gap-gutter-sm self-end py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-low cursor-pointer">
+                      <label className="flex items-center gap-gutter-sm self-end py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-low cursor-pointer sm:col-span-2">
                         <input type="checkbox" checked={printerDraft.autoPrint} onChange={(e) => setPrinterDraft((d) => ({ ...d, autoPrint: e.target.checked }))} />
                         <span className="font-body text-body-md text-on-surface">Imprimir automáticamente al cobrar</span>
                       </label>
@@ -3290,9 +4098,27 @@ export default function App() {
                         <Input label="Dirección" value={printerDraft.address} onChange={(v)=>setPrinterDraft((d)=>({ ...d, address: v }))} />
                         <Input label="Teléfono" value={printerDraft.phone} onChange={(v)=>setPrinterDraft((d)=>({ ...d, phone: v }))} />
                         <label className="flex flex-col gap-gutter-xs">
-                          <span className="font-label text-label-sm text-on-surface-variant">IVA (%)</span>
-                          <input type="number" min={0} max={100} step="0.01" value={printerDraft.ivaRate} onChange={(e)=>setPrinterDraft((d)=>({ ...d, ivaRate: Number(e.target.value) }))} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+                          <span className="font-label text-label-sm text-on-surface-variant">Tipo de IVA</span>
+                          <select
+                            aria-label="Tipo de IVA"
+                            value={ivaSelectValue}
+                            onChange={(e) => {
+                              if (e.target.value === 'otro') { setIvaCustomMode(true); return }
+                              setIvaCustomMode(false)
+                              setPrinterDraft((d) => ({ ...d, ivaRate: Number(e.target.value) }))
+                            }}
+                            className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface"
+                          >
+                            {IVA_TYPES.map((t) => <option key={t.rate} value={String(t.rate)}>{t.label}</option>)}
+                            <option value="otro">Otro porcentaje (%)</option>
+                          </select>
                         </label>
+                        {ivaSelectValue === 'otro' && (
+                          <label className="flex flex-col gap-gutter-xs">
+                            <span className="font-label text-label-sm text-on-surface-variant">Porcentaje de IVA (%)</span>
+                            <input aria-label="Porcentaje de IVA" type="number" min={0} max={100} step="0.01" value={printerDraft.ivaRate} onChange={(e)=>setPrinterDraft((d)=>({ ...d, ivaRate: Number(e.target.value) }))} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+                          </label>
+                        )}
                         <label className="flex flex-col gap-gutter-xs">
                           <span className="font-label text-label-sm text-on-surface-variant">Temporada / formato</span>
                           <select value={printerDraft.season} onChange={(e)=>applyTicketSeason(e.target.value)} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface">
@@ -3307,7 +4133,7 @@ export default function App() {
                           </select>
                         </label>
                       </div>
-                      <p className="font-body text-body-sm text-on-surface-variant">Formato actual: <span className="font-medium text-on-surface">{seasonLabel}</span>. El IVA se calcula dentro del total (subtotal + IVA = total).</p>
+                      <p className="font-body text-body-sm text-on-surface-variant">Formato actual: <span className="font-medium text-on-surface">{seasonLabel}</span>. El IVA se calcula dentro del total (subtotal + IVA = total) y aparece con su porcentaje en el ticket y en los reportes; elige 16% o 8% según tu tipo de IVA.</p>
                     </div>
 
                     <div className="p-gutter-md rounded border border-outline-variant bg-surface-container-low flex flex-col gap-gutter-sm">
@@ -3383,7 +4209,7 @@ export default function App() {
                         <span>Guardar cambios</span>
                       </button>
                       {printerDirty && (
-                        <button type="button" onClick={() => setPrinterDraft(printer)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant text-on-surface font-label text-label-lg hover:bg-surface-container">Descartar</button>
+                        <button type="button" onClick={() => { setPrinterDraft({ ...printer, ...(desktopApi && printerDeviceName ? { deviceName: printerDeviceName } : {}) }); setIvaCustomMode(false) }} className="px-gutter-md py-gutter-sm rounded border border-outline-variant text-on-surface font-label text-label-lg hover:bg-surface-container">Descartar</button>
                       )}
                     </div>
                   </div>
@@ -3420,7 +4246,7 @@ export default function App() {
                         />
                       </div>
                     </div>
-                    <p className="font-body text-body-sm text-on-surface-variant">Ticket completo a escala (ejemplo con combo). Impresora: <span className="font-medium text-on-surface">{printerDraft.name.trim() || '—'}</span> · <span className="font-medium text-on-surface">{previewCopies}</span> copia(s).</p>
+                    <p className="font-body text-body-sm text-on-surface-variant">Ticket completo a escala (ejemplo con combo). Impresora: <span className="font-medium text-on-surface">{desktopApi ? (printers.find((p) => p.name === printerDraft.deviceName)?.displayName || (printerDraft.deviceName ? printerDraft.deviceName : AUTO_DEFAULT_PRINTER_NAME)) : (printerDraft.name.trim() || '—')}</span> · <span className="font-medium text-on-surface">{previewCopies}</span> copia(s).</p>
                   </aside>
                 </div>
               </article>
@@ -3671,30 +4497,79 @@ export default function App() {
                       <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">database</span>
                       <span>Base de datos de producción y respaldo</span>
                     </h3>
-                    <p className="font-body text-body-sm text-on-surface-variant">Tus registros se guardan automáticamente en este navegador (IndexedDB: <span className="font-mono">{DB_NAME}</span>, esquema v{SCHEMA_VERSION}). Las actualizaciones de la app no borran lo registrado. Descarga un respaldo para transferir tus datos a otro equipo o navegador.</p>
+                    <p className="font-body text-body-sm text-on-surface-variant">Tus registros se guardan automáticamente en este dispositivo (IndexedDB: <span className="font-mono">{DB_NAME}</span>, esquema v{SCHEMA_VERSION}) y, si hay internet, también en la base compartida. Cada cambio genera un respaldo automático {desktopApi ? 'en una carpeta local de este equipo' : 'dentro de la base local del navegador'}, aunque estés sin conexión.</p>
                   </div>
-                  <span className="shrink-0 px-gutter-sm py-gutter-xs rounded-full bg-success-container text-on-success-container font-label text-label-sm">Guardado automático activo</span>
+                  <span className="shrink-0 px-gutter-sm py-gutter-xs rounded-full bg-success-container text-on-success-container font-label text-label-sm">Respaldo automático activo</span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-gutter-sm">
-                  {([['Productos', products.length], ['Ventas', sales.length], ['Compras', purchases.length], ['Cortes', cuts.length]] as const).map(([label, count]) => (
-                    <div key={label} className="p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">
-                      <p className="font-label text-label-sm text-on-surface-variant">{label}</p>
-                      <p className="font-mono text-title-md text-on-surface tabular-nums">{count}</p>
-                    </div>
-                  ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-gutter-sm">
+                  <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">
+                    <p className="font-label text-label-sm text-on-surface-variant">Último respaldo automático</p>
+                    <p className="font-mono text-mono-sm text-on-surface">{lastAutoBackupAt ? formatClock(lastAutoBackupAt) : 'Pendiente…'}</p>
+                  </div>
+                  <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">
+                    <p className="font-label text-label-sm text-on-surface-variant">Respaldos guardados</p>
+                    <p className="font-mono text-mono-sm text-on-surface">{desktopApi ? `${autoBackupCount} archivo(s) (máx. 30)` : internalAutoBackupAvailable ? '1 respaldo interno' : 'Pendiente…'}</p>
+                  </div>
+                  <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">
+                    <p className="font-label text-label-sm text-on-surface-variant">Copia en la nube</p>
+                    <p className="font-body text-body-sm text-on-surface">
+                      {cloudConfig
+                        ? cloudStatus.state === 'synced'
+                          ? `Sincronizada${cloudStatus.lastSyncedAt ? ` (${formatClock(cloudStatus.lastSyncedAt)})` : ''}`
+                          : cloudStatus.state === 'error'
+                            ? 'Sin conexión: se subirá automáticamente al reconectar'
+                            : cloudStatus.state === 'syncing' ? 'Sincronizando…' : 'Conectada'
+                        : 'Solo copia local (sin base compartida)'}
+                    </p>
+                  </div>
+                  <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">
+                    <p className="font-label text-label-sm text-on-surface-variant">Dónde se guarda</p>
+                    <p className="font-mono text-mono-xs text-on-surface break-all" title={desktopApi ? autoBackupFolder : undefined}>{desktopApi ? (autoBackupFolder || 'Carpeta de respaldos de GarPoz') : 'IndexedDB local del navegador'}</p>
+                  </div>
                 </div>
+                {autoBackupError && (
+                  <p role="alert" className="rounded border border-error bg-error-container px-gutter-sm py-gutter-xs font-body text-body-sm text-on-error-container">No se pudo guardar el último respaldo automático: {autoBackupError}</p>
+                )}
                 <div className="flex flex-wrap items-center gap-gutter-sm">
-                  <button type="button" onClick={exportBackup} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container">
+                  <button type="button" onClick={() => void runAutoBackup(true)} disabled={autoBackupBusy} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container disabled:opacity-50">
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">backup</span>
+                    <span>{autoBackupBusy ? 'Respaldando…' : 'Respaldar ahora'}</span>
+                  </button>
+                  {desktopApi && (
+                    <button type="button" onClick={() => void openAutoBackupFolder()} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md hover:bg-surface-container">
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">folder_open</span>
+                      <span>Abrir carpeta</span>
+                    </button>
+                  )}
+                  <button type="button" onClick={exportBackup} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md hover:bg-surface-container">
                     <span className="material-symbols-outlined text-title-md" aria-hidden="true">download</span>
                     <span>Descargar respaldo (.json)</span>
                   </button>
                   <label className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-md cursor-pointer hover:bg-surface-container">
                     <span className="material-symbols-outlined text-title-md" aria-hidden="true">upload</span>
-                    <span>Restaurar respaldo</span>
+                    <span>Restaurar desde archivo</span>
                     <input type="file" accept=".json,application/json" className="hidden" onChange={handleRestoreFile} />
                   </label>
                 </div>
-                <p className="font-body text-body-sm text-on-surface-variant">El respaldo incluye productos, ventas, compras, cortes, movimientos, personas, combos, proveedores, categorías, impresora y formatos de ticket. Restaurar un respaldo reemplaza los datos actuales, así que descarga uno antes de hacerlo.</p>
+                <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest flex flex-col gap-gutter-xs">
+                  <p className="font-label text-label-md text-on-surface">Recuperar un respaldo automático</p>
+                  {desktopApi ? (
+                    <div className="flex flex-wrap items-center gap-gutter-xs">
+                      <select aria-label="Respaldo automático" value={selectedAutoBackup} onChange={(e) => setSelectedAutoBackup(e.target.value)} disabled={autoBackupFiles.length === 0} className="min-w-64 flex-1 py-gutter-xs px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-mono text-mono-sm text-on-surface disabled:opacity-50">
+                        {autoBackupFiles.length === 0 && <option value="">Sin respaldos automáticos todavía</option>}
+                        {autoBackupFiles.map((file) => <option key={file.name} value={file.name}>{formatClock(file.savedAt)} · {Math.max(1, Math.round(file.size / 1024))} KB</option>)}
+                      </select>
+                      <button type="button" onClick={() => void restoreSelectedAutoBackup()} disabled={autoBackupFiles.length === 0} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md hover:bg-surface-container disabled:opacity-50">Restaurar automático</button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-gutter-xs">
+                      <span className="flex-1 font-body text-body-sm text-on-surface-variant">{internalAutoBackupAvailable ? `Respaldo interno disponible${lastAutoBackupAt ? ` de ${formatClock(lastAutoBackupAt)}` : ''}.` : 'El primer respaldo interno se creará en unos segundos.'}</span>
+                      <button type="button" onClick={() => void restoreSelectedAutoBackup()} disabled={!internalAutoBackupAvailable} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md hover:bg-surface-container disabled:opacity-50">Restaurar automático</button>
+                    </div>
+                  )}
+                  <p className="font-body text-body-sm text-on-surface-variant">Antes de reemplazar los datos se guarda otro respaldo automático del estado actual. Si el equipo está conectado a la base compartida, la restauración también reemplaza la copia en la nube.</p>
+                </div>
+                <p className="font-body text-body-sm text-on-surface-variant">El respaldo incluye productos, ventas, compras, cortes, movimientos, personas, combos, proveedores, categorías, impresora y formatos de ticket.</p>
               </article>
             </section>
             )
@@ -3747,7 +4622,7 @@ export default function App() {
               if (!(price > 0)) { notify('warning', 'El precio del combo debe ser mayor a 0.'); return }
               const normal = round2(selected.reduce((sum, p) => sum + p.salePrice, 0))
               if (price >= normal) { notify('warning', `El precio del combo (${mxn(price)}) debe ser menor al precio normal (${mxn(normal)}).`); return }
-              const combo: Combo = { id: comboForm.id || `combo-${Date.now()}`, name, description: comboForm.description.trim() || undefined, season: comboForm.season.trim() || undefined, products: selected.map((p) => p.name), price: round2(price), status: comboForm.status }
+              const combo: Combo = { id: comboForm.id || makeId('combo'), name, description: comboForm.description.trim() || undefined, season: comboForm.season.trim() || undefined, products: selected.map((p) => p.name), price: round2(price), status: comboForm.status }
               setCombos((prev) => comboForm.id ? prev.map((c) => c.id === comboForm.id ? combo : c) : [combo, ...prev])
               setShowComboForm(false)
               setComboForm(emptyComboForm)
@@ -3959,8 +4834,47 @@ export default function App() {
               return { year, amount: yearSales.reduce((sum, x) => sum + x.total, 0), tickets: yearSales.length }
             })
             const selectedYearData = reportYearData.find((d) => d.year === reportYearSelected) || { year: reportYearSelected, amount: 0, tickets: 0 }
+            const handlePrintReport = () => {
+              const now = new Date()
+              const generatedAt = `${formatLongDate(TODAY)} ${now.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`
+              const reportData: ReportPrintData = {
+                businessName: printer.businessName || 'GarPoz',
+                slogan: printer.slogan,
+                address: printer.address,
+                phone: printer.phone,
+                logo: printer.logo,
+                periodLabel,
+                ivaRate: printer.ivaRate,
+                generatedAt,
+                totals: { sales: repTotal, tickets: repTickets, average: repAvg, items: repItems, pending: repPay.por_pagar },
+                payments: [
+                  { label: 'Efectivo', amount: repPay.efectivo },
+                  { label: 'Tarjeta', amount: repPay.tarjeta },
+                  { label: 'Transferencia', amount: repPay.transferencia },
+                  { label: 'Por pagar', amount: repPay.por_pagar },
+                ],
+                topProducts: topProducts.map((p) => ({ name: p.name, units: p.units, revenue: p.revenue })),
+                sales: repSales.slice(0, 150).map((s) => ({
+                  folio: s.folio, date: s.date, time: s.time,
+                  method: paymentMethodLabel(s.paymentMethod, s.customerName),
+                  items: s.items, total: s.total,
+                })),
+                truncatedSales: repSales.length > 150,
+              }
+              void printSalesReport(reportData)
+            }
             return (
               <section className="flex flex-col gap-gutter-md">
+                <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+                  <div>
+                    <h2 className="font-headline text-headline-md text-on-surface">Reportes</h2>
+                    <p className="font-body text-body-sm text-on-surface-variant">Consulta el periodo y envíalo directo a la impresora configurada.</p>
+                  </div>
+                  <button type="button" onClick={handlePrintReport} disabled={printingBusy} className="inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:bg-primary-container disabled:opacity-50">
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">print</span>
+                    <span>{printingBusy ? 'Preparando impresión…' : 'Imprimir reporte'}</span>
+                  </button>
+                </div>
                 <div className="flex flex-col gap-gutter-sm" role="group" aria-label="Periodo del reporte">
                   <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
                     <div className="flex flex-wrap items-center gap-gutter-xs">
@@ -4086,6 +5000,75 @@ export default function App() {
 
         </main>
       </div>
+
+      {purchaseToDelete && (() => {
+        const isReceived = purchaseToDelete.status === 'recibida'
+        const blockers = purchaseDeleteBlockers(purchaseToDelete)
+        return (
+          <div className="fixed inset-0 z-[75] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Eliminar compra" onClick={(e) => { if (e.target === e.currentTarget) setPurchaseToDeleteId(null) }}>
+            <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+              <div>
+                <h3 className="font-title text-title-lg text-on-surface">Eliminar compra</h3>
+                <p className="font-body text-body-sm text-on-surface-variant">Compra <span className="font-mono text-on-surface">{purchaseToDelete.folio}</span> · {purchaseToDelete.supplier} · {mxn(purchaseToDelete.total)}</p>
+              </div>
+              {isReceived ? (
+                blockers.length > 0 ? (
+                  <div className="rounded border border-error bg-error-container p-gutter-sm flex flex-col gap-gutter-xs font-body text-body-sm text-on-error-container">
+                    <p className="font-medium">No se puede eliminar porque parte de esa mercancía ya se vendió y el stock quedaría negativo:</p>
+                    <ul className="list-disc pl-5">
+                      {blockers.map((b) => <li key={b}>{b}</li>)}
+                    </ul>
+                  </div>
+                ) : (
+                  <p className="rounded border border-warning bg-warning-container p-gutter-sm font-body text-body-sm text-on-warning-container">Esta compra ya se recibió: al eliminarla se restarán las cantidades compradas de las existencias actuales. Esta acción no se puede deshacer.</p>
+                )
+              ) : (
+                <p className="rounded border border-outline-variant bg-surface-container-low p-gutter-sm font-body text-body-sm text-on-surface-variant">{purchaseToDelete.status === 'borrador' ? 'Es un borrador: no afectó existencias ni costos.' : 'La compra está cancelada: no afecta existencias.'} Esta acción no se puede deshacer.</p>
+              )}
+              <div className="flex flex-wrap justify-end gap-gutter-sm">
+                <button type="button" onClick={() => setPurchaseToDeleteId(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
+                <button type="button" onClick={confirmDeletePurchase} disabled={isReceived && blockers.length > 0} className="px-gutter-md py-gutter-sm rounded bg-error text-on-error font-label text-label-md disabled:opacity-50 disabled:cursor-not-allowed">Eliminar compra</button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {cutToDelete && (
+        <div className="fixed inset-0 z-[75] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Eliminar corte" onClick={(e) => { if (e.target === e.currentTarget) setCutToDeleteId(null) }}>
+          <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+            <div>
+              <h3 className="font-title text-title-lg text-on-surface">Eliminar corte</h3>
+              <p className="font-body text-body-sm text-on-surface-variant">Corte <span className="font-mono text-on-surface">{cutToDelete.folio}</span> · {cutToDelete.date} {cutToDelete.time} · {mxn(cutToDelete.totalSales)}</p>
+            </div>
+            <p className="rounded border border-warning bg-warning-container p-gutter-sm font-body text-body-sm text-on-warning-container">Se eliminará solo el registro del corte; las ventas no se modifican. Si era el corte de hoy, podrás volver a realizarlo. Esta acción no se puede deshacer.</p>
+            <div className="flex flex-wrap justify-end gap-gutter-sm">
+              <button type="button" onClick={() => setCutToDeleteId(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
+              <button type="button" onClick={confirmDeleteCut} className="px-gutter-md py-gutter-sm rounded bg-error text-on-error font-label text-label-md">Eliminar corte</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDraft && (
+        <div className="fixed inset-0 z-[85] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Recuperar venta en curso">
+          <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+            <div>
+              <h3 className="font-title text-title-lg text-on-surface">Venta en curso sin cobrar</h3>
+              <p className="font-body text-body-sm text-on-surface-variant">GarPoz encontró un carrito guardado antes de que la app se cerrara o se cortara la luz ({formatClock(pendingDraft.savedAt)}). No se registró ninguna venta todavía.</p>
+            </div>
+            <ul className="font-body text-body-sm text-on-surface-variant list-disc pl-5">
+              <li>{pendingDraft.cart.reduce((sum, item) => sum + Math.max(0, Number(item.quantity) || 0), 0)} artículo(s) en {pendingDraft.cart.length} línea(s).</li>
+              <li>Se revisarán precios y existencias actuales al recuperarlo.</li>
+            </ul>
+            <p className="font-body text-body-sm text-warning">Si la venta ya se cobró en otro dispositivo, descarta este borrador para no cobrarla dos veces.</p>
+            <div className="flex flex-wrap justify-end gap-gutter-sm">
+              <button type="button" onClick={discardPendingDraft} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md hover:bg-surface-container">Descartar borrador</button>
+              <button type="button" onClick={recoverPendingDraft} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:opacity-90">Recuperar venta en curso</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {pendingRestore && (
         <div className="fixed inset-0 z-[80] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Confirmar restauración de respaldo" onClick={(e) => { if (e.target === e.currentTarget && !backupBusy) setPendingRestore(null) }}>
@@ -4347,11 +5330,11 @@ function TypeBadge({ type }: { type: string }) {
   return <span className={`px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${styles[type] ?? 'bg-surface-container text-on-surface-variant'}`}>{type}</span>
 }
 
-function Input({ label, value, onChange, type = 'text', required = false }: { label: string; value: string; onChange: (v: string) => void; type?: string; required?: boolean }) {
+function Input({ label, value, onChange, type = 'text', required = false, onKeyDown }: { label: string; value: string; onChange: (v: string) => void; type?: string; required?: boolean; onKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void }) {
   return (
     <label className="flex flex-col gap-gutter-xs">
       <span className="font-label text-label-sm text-on-surface-variant">{label}</span>
-      <input type={type} value={value} required={required} onChange={(e) => onChange(e.target.value)} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+      <input type={type} value={value} required={required} onChange={(e) => onChange(e.target.value)} onKeyDown={onKeyDown} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
     </label>
   )
 }
@@ -4389,7 +5372,7 @@ function YearBarChart({ years, selectedYear, onSelect }: { years: { year: number
     const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10
     return step * pow
   })()
-  const currentYear = Number(TODAY.slice(0, 4))
+  const currentYear = Number(todayIso().slice(0, 4))
   const BAR_MAX = 88
   return (
     <div className="w-full" role="group" aria-label="Gráfica de ventas por año">
@@ -4459,7 +5442,7 @@ function SalesBarChart({ days, onSelect, selectedDate }: { days: { date: string;
           ))}
           <div className="relative z-10 h-full flex items-end gap-1">
             {days.map((d) => {
-              const isToday = d.date === TODAY
+              const isToday = d.date === todayIso()
               const isSelected = selectedDate === d.date
               const height = d.amount > 0 ? Math.max(6, Math.round((d.amount / niceMax) * BAR_MAX)) : 2
               const barColor = d.amount === 0 ? 'bg-outline-variant' : isSelected ? 'bg-primary' : isToday ? 'bg-success' : 'bg-primary/75 group-hover:bg-primary'

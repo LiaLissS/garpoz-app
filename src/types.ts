@@ -135,6 +135,8 @@ export interface ActivityItem {
 
 export type PrinterSettings = {
   name: string
+  /** Nombre interno de la impresora en Windows (solo se guarda en este dispositivo, no se sincroniza). */
+  deviceName?: string
   width: '58' | '80'
   copies: number
   autoPrint: boolean

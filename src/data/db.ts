@@ -10,6 +10,7 @@ import type {
   Supplier,
   TicketTemplate,
 } from '../types'
+import { normalizeProductUnit } from '../lib/units'
 
 /**
  * Base de datos de producción de GarPoz (IndexedDB).
@@ -68,11 +69,41 @@ export type CollectionMap = {
   categories: string[]
 }
 
+/** Borrador de la venta en curso (diario de escritura para recuperar tras un corte de luz o cierre inesperado). */
+export type PosDraft = {
+  cart: {
+    key: string
+    productId: string
+    comboId?: string
+    isCombo?: boolean
+    name: string
+    barcode: string
+    price: number
+    quantity: number
+    discount: number
+    stock: number
+    comboItems?: { productId: string; name: string; quantity: number }[]
+  }[]
+  payMethod: string
+  cashReceived: string
+  payRef: string
+  selectedPersonId: string
+  mixedPays: { method: string; amount: number; reference: string }[]
+  savedAt: string
+}
+
 export type DatabaseSnapshot = CollectionMap & {
   meta: {
     printer: PrinterSettings | null
     ticketTemplates: TicketTemplate[]
     initializedAt: string | null
+    /** Preferencia local de impresora (no se mezcla con la nube). */
+    printerDeviceName?: string
+    /** Venta en curso guardada como borrador. */
+    posDraft?: PosDraft | null
+    /** Último respaldo automático guardado dentro de IndexedDB (modo navegador). */
+    autoBackupAt?: string | null
+    autoBackup?: GarpozBackup | null
   }
 }
 
@@ -147,6 +178,19 @@ export function openDatabase(): Promise<IDBDatabase> {
     }
   })
   return dbPromise
+}
+
+/** Cierra la conexión actual (pruebas o mantenimiento); la próxima operación vuelve a abrir la base. */
+export async function closeDatabase(): Promise<void> {
+  const pending = dbPromise
+  dbPromise = null
+  if (!pending) return
+  try {
+    const db = await pending
+    db.close()
+  } catch {
+    /* la base nunca se abrió */
+  }
 }
 
 function readLegacy<T>(key: string): T | null {
@@ -302,7 +346,7 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     await saveMetaValue('initializedAt', initializedAt)
     await saveMetaValue('schemaVersion', SCHEMA_VERSION)
   }
-  const [products, sales, purchases, cuts, activity, persons, combos, suppliers, categoryRows, printer, ticketTemplates] = await Promise.all([
+  const [products, sales, purchases, cuts, activity, persons, combos, suppliers, categoryRows, printer, ticketTemplates, printerDeviceName, posDraftRaw, autoBackupAt] = await Promise.all([
     getAllFromStore<Product>(db, 'products'),
     getAllFromStore<Sale>(db, 'sales'),
     getAllFromStore<Purchase>(db, 'purchases'),
@@ -314,9 +358,13 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     getAllFromStore<{ name: string }>(db, 'categories'),
     getMetaValue<PrinterSettings>(db, 'printer'),
     getMetaValue<TicketTemplate[]>(db, 'ticketTemplates'),
+    getMetaValue<string>(db, 'printerDeviceName'),
+    getMetaValue<unknown>(db, 'posDraft'),
+    getMetaValue<string>(db, 'autoBackupAt'),
   ])
   return {
-    products,
+    // Normaliza unidades heredadas ("grm" → "g", "mil" → "ml") sin alterar el resto del producto.
+    products: products.map((p) => ({ ...p, unit: normalizeProductUnit(p.unit) })),
     sales,
     purchases,
     cuts,
@@ -329,25 +377,182 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
       printer: isRecord(printer) ? (printer as PrinterSettings) : null,
       ticketTemplates: migratingTemplates(ticketTemplates),
       initializedAt,
+      printerDeviceName: typeof printerDeviceName === 'string' ? printerDeviceName : undefined,
+      posDraft: parsePosDraft(posDraftRaw),
+      autoBackupAt: typeof autoBackupAt === 'string' ? autoBackupAt : null,
     },
   }
+}
+
+const isFiniteNumberValue = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+
+/** Valida el borrador de venta guardado; devuelve null si no es utilizable. */
+export function parsePosDraft(raw: unknown): PosDraft | null {
+  if (!isRecord(raw) || !Array.isArray(raw.cart)) return null
+  const cart: PosDraft['cart'] = []
+  for (const item of raw.cart) {
+    if (!isRecord(item)) continue
+    if (typeof item.key !== 'string' || typeof item.productId !== 'string' || typeof item.name !== 'string') continue
+    if (typeof item.barcode !== 'string' || !isFiniteNumberValue(item.price) || !isFiniteNumberValue(item.quantity) || !isFiniteNumberValue(item.discount)) continue
+    if (item.quantity <= 0 || item.price < 0 || item.discount < 0) continue
+    const comboItems = Array.isArray(item.comboItems)
+      ? item.comboItems.filter((ci): ci is { productId: string; name: string; quantity: number } => (
+        isRecord(ci) && typeof ci.productId === 'string' && typeof ci.name === 'string' && isFiniteNumberValue(ci.quantity) && ci.quantity > 0
+      ))
+      : undefined
+    cart.push({
+      key: item.key,
+      productId: item.productId,
+      comboId: typeof item.comboId === 'string' ? item.comboId : undefined,
+      isCombo: item.isCombo === true,
+      name: item.name,
+      barcode: item.barcode,
+      price: item.price,
+      quantity: item.quantity,
+      discount: item.discount,
+      stock: isFiniteNumberValue(item.stock) ? item.stock : 0,
+      comboItems,
+    })
+  }
+  const payMethods = new Set(['efectivo', 'tarjeta', 'transferencia', 'por_pagar', 'mixto'])
+  const mixedPays = Array.isArray(raw.mixedPays)
+    ? raw.mixedPays.filter((p): p is PosDraft['mixedPays'][number] => (
+      isRecord(p) && typeof p.method === 'string' && ['efectivo', 'tarjeta', 'transferencia'].includes(p.method) &&
+      isFiniteNumberValue(p.amount) && typeof p.reference === 'string'
+    )).map((p) => ({ method: p.method, amount: p.amount, reference: p.reference }))
+    : []
+  return {
+    cart,
+    payMethod: typeof raw.payMethod === 'string' && payMethods.has(raw.payMethod) ? raw.payMethod : 'efectivo',
+    cashReceived: typeof raw.cashReceived === 'string' ? raw.cashReceived : '',
+    payRef: typeof raw.payRef === 'string' ? raw.payRef : '',
+    selectedPersonId: typeof raw.selectedPersonId === 'string' ? raw.selectedPersonId : '',
+    mixedPays,
+    savedAt: typeof raw.savedAt === 'string' ? raw.savedAt : new Date().toISOString(),
+  }
+}
+
+/**
+ * Guarda varias colecciones en UNA sola transacción atómica (venta + existencias + movimientos).
+ * Si la app o la PC se apagan a mitad de la operación, IndexedDB confirma todo o nada.
+ */
+export function saveCollectionsAtomic(
+  changes: Partial<{ [K in CollectionStore]: CollectionMap[K] }>,
+  metaChanges?: Record<string, unknown>,
+): Promise<void> {
+  const names = (Object.keys(changes) as CollectionStore[]).filter((name) => changes[name] !== undefined)
+  const metaKeys = metaChanges ? Object.keys(metaChanges) : []
+  if (names.length === 0 && metaKeys.length === 0) return Promise.resolve()
+  const stores: StoreName[] = [...names, ...(metaKeys.length > 0 ? (['meta'] as StoreName[]) : [])]
+  const label = [...names, ...metaKeys].join(', ')
+  return openDatabase().then((db) => new Promise<void>((resolve, reject) => {
+    let tx: IDBTransaction
+    try {
+      tx = db.transaction(stores, 'readwrite')
+    } catch (error) {
+      reject(error)
+      return
+    }
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error || new Error(`No se pudieron guardar los cambios (${label}).`))
+    tx.onabort = () => reject(tx.error || new Error(`No se pudieron guardar los cambios (${label}).`))
+    try {
+      for (const storeName of names) {
+        const store = tx.objectStore(storeName)
+        store.clear()
+        const items = changes[storeName] as unknown[]
+        if (storeName === 'categories') {
+          for (const name of items as string[]) store.put({ name })
+        } else {
+          for (const item of items) store.put(item)
+        }
+      }
+      if (metaKeys.length > 0) {
+        const metaStore = tx.objectStore('meta')
+        for (const key of metaKeys) metaStore.put({ key, value: metaChanges?.[key] })
+      }
+    } catch (error) {
+      // Un error síncrono (llave inválida, dato no clonable) debe abortar TODA la transacción;
+      // si solo se rechazara la promesa, IndexedDB podría confirmar los almacenes ya escritos.
+      try { tx.abort() } catch { /* la transacción ya terminó */ }
+      reject(error instanceof Error ? error : new Error(`No se pudieron guardar los cambios (${label}).`))
+    }
+  }))
+}
+
+export function loadPosDraft(): Promise<PosDraft | null> {
+  return openDatabase()
+    .then((db) => getMetaValue<unknown>(db, 'posDraft'))
+    .then((raw) => parsePosDraft(raw))
+    .catch(() => null)
+}
+
+export function savePosDraft(draft: PosDraft | null): Promise<void> {
+  return saveMetaValue('posDraft', draft)
+}
+
+export function loadLocalPrinterDeviceName(): Promise<string> {
+  return openDatabase()
+    .then((db) => getMetaValue<string>(db, 'printerDeviceName'))
+    .then((value) => (typeof value === 'string' ? value : ''))
+    .catch(() => '')
+}
+
+export function saveLocalPrinterDeviceName(deviceName: string): Promise<void> {
+  return saveMetaValue('printerDeviceName', deviceName || '')
+}
+
+export async function loadInternalAutoBackup(): Promise<{ savedAt: string | null; backup: GarpozBackup | null }> {
+  try {
+    const db = await openDatabase()
+    const [savedAt, raw] = await Promise.all([
+      getMetaValue<string>(db, 'autoBackupAt'),
+      getMetaValue<unknown>(db, 'autoBackup'),
+    ])
+    if (!raw) return { savedAt: typeof savedAt === 'string' ? savedAt : null, backup: null }
+    try {
+      return { savedAt: typeof savedAt === 'string' ? savedAt : null, backup: parseBackup(raw) }
+    } catch {
+      return { savedAt: typeof savedAt === 'string' ? savedAt : null, backup: null }
+    }
+  } catch {
+    return { savedAt: null, backup: null }
+  }
+}
+
+export async function saveInternalAutoBackup(backup: GarpozBackup): Promise<string> {
+  const savedAt = backup.exportedAt || new Date().toISOString()
+  // El respaldo y su fecha se guardan en una sola transacción para que nunca queden desfasados.
+  await saveCollectionsAtomic({}, { autoBackup: backup, autoBackupAt: savedAt })
+  return savedAt
 }
 
 // Guarda una colección completa en una transacción atómica: si algo falla, los datos
 // anteriores quedan intactos. Nunca se usa para vaciar datos sin reemplazo completo.
 export function saveCollection<K extends CollectionStore>(storeName: K, items: CollectionMap[K]): Promise<void> {
   return openDatabase().then((db) => new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite')
-    const store = tx.objectStore(storeName)
-    store.clear()
-    if (storeName === 'categories') {
-      for (const item of items as string[]) store.put({ name: item })
-    } else {
-      for (const item of items as unknown[]) store.put(item)
+    let tx: IDBTransaction
+    try {
+      tx = db.transaction(storeName, 'readwrite')
+    } catch (error) {
+      reject(error)
+      return
     }
     tx.oncomplete = () => resolve()
     tx.onerror = () => reject(tx.error || new Error(`No se pudo guardar ${storeName}.`))
     tx.onabort = () => reject(tx.error || new Error(`No se pudo guardar ${storeName}.`))
+    try {
+      const store = tx.objectStore(storeName)
+      store.clear()
+      if (storeName === 'categories') {
+        for (const item of items as string[]) store.put({ name: item })
+      } else {
+        for (const item of items as unknown[]) store.put(item)
+      }
+    } catch (error) {
+      try { tx.abort() } catch { /* la transacción ya terminó */ }
+      reject(error instanceof Error ? error : new Error(`No se pudo guardar ${storeName}.`))
+    }
   }))
 }
 
@@ -408,7 +613,8 @@ export function parseBackup(input: unknown): GarpozBackup {
       !isFiniteNumber(item.salePrice) || !isFiniteNumber(item.cost) || !isFiniteNumber(item.stock) ||
       !isFiniteNumber(item.minStock) || typeof item.unit !== 'string' || typeof item.active !== 'boolean'
     ) invalidBackupItem('products', i)
-    return item as unknown as Product
+    const rawProduct = item as unknown as Product
+    return { ...rawProduct, unit: normalizeProductUnit(rawProduct.unit) }
   })
   const suppliers = list<unknown>('suppliers').map((item, i) => {
     if (
@@ -508,33 +714,46 @@ export function parseBackup(input: unknown): GarpozBackup {
 export async function restoreDatabase(backup: GarpozBackup): Promise<void> {
   const db = await openDatabase()
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(ALL_STORES, 'readwrite')
-    const putCollection = (storeName: CollectionStore, items: unknown[]) => {
-      const store = tx.objectStore(storeName)
-      store.clear()
-      if (storeName === 'categories') {
-        for (const name of items as string[]) store.put({ name })
-      } else {
-        for (const item of items) store.put(item)
-      }
+    let tx: IDBTransaction
+    try {
+      tx = db.transaction(ALL_STORES, 'readwrite')
+    } catch (error) {
+      reject(error)
+      return
     }
-    putCollection('products', backup.data.products)
-    putCollection('sales', backup.data.sales)
-    putCollection('purchases', backup.data.purchases)
-    putCollection('cuts', backup.data.cuts)
-    putCollection('activity', backup.data.activity)
-    putCollection('persons', backup.data.persons)
-    putCollection('combos', backup.data.combos)
-    putCollection('suppliers', backup.data.suppliers)
-    putCollection('categories', backup.data.categories)
-    const metaStore = tx.objectStore('meta')
-    metaStore.put({ key: 'printer', value: backup.meta.printer })
-    metaStore.put({ key: 'ticketTemplates', value: backup.meta.ticketTemplates })
-    metaStore.put({ key: 'schemaVersion', value: SCHEMA_VERSION })
-    metaStore.put({ key: 'restoredAt', value: new Date().toISOString() })
-    metaStore.put({ key: 'initializedAt', value: new Date().toISOString() })
     tx.oncomplete = () => resolve()
     tx.onerror = () => reject(tx.error || new Error('No se pudo restaurar el respaldo.'))
     tx.onabort = () => reject(tx.error || new Error('No se pudo restaurar el respaldo.'))
+    try {
+      const putCollection = (storeName: CollectionStore, items: unknown[]) => {
+        const store = tx.objectStore(storeName)
+        store.clear()
+        if (storeName === 'categories') {
+          for (const name of items as string[]) store.put({ name })
+        } else {
+          for (const item of items) store.put(item)
+        }
+      }
+      putCollection('products', backup.data.products)
+      putCollection('sales', backup.data.sales)
+      putCollection('purchases', backup.data.purchases)
+      putCollection('cuts', backup.data.cuts)
+      putCollection('activity', backup.data.activity)
+      putCollection('persons', backup.data.persons)
+      putCollection('combos', backup.data.combos)
+      putCollection('suppliers', backup.data.suppliers)
+      putCollection('categories', backup.data.categories)
+      const metaStore = tx.objectStore('meta')
+      metaStore.put({ key: 'printer', value: backup.meta.printer })
+      metaStore.put({ key: 'ticketTemplates', value: backup.meta.ticketTemplates })
+      metaStore.put({ key: 'schemaVersion', value: SCHEMA_VERSION })
+      metaStore.put({ key: 'restoredAt', value: new Date().toISOString() })
+      metaStore.put({ key: 'initializedAt', value: new Date().toISOString() })
+      // La venta en curso ya no corresponde a los datos restaurados.
+      metaStore.put({ key: 'posDraft', value: null })
+    } catch (error) {
+      try { tx.abort() } catch { /* la transacción ya terminó */ }
+      reject(error instanceof Error ? error : new Error('No se pudo restaurar el respaldo.'))
+    }
   })
 }
