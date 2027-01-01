@@ -473,6 +473,158 @@ describe('GarPoz — productos, acciones rápidas y unidades', () => {
   })
 })
 
+describe('GarPoz — seguridad: contraseña, existencias, eliminación y proveedores', () => {
+  async function unlockPassword(prompt: HTMLElement, password: string) {
+    fireEvent.change(within(prompt).getByLabelText('Contraseña de administrador'), { target: { value: password } })
+    fireEvent.click(within(prompt).getByRole('button', { name: 'Continuar' }))
+  }
+
+  it('pide contraseña para ajustar, restar y registrar entradas de existencias', async () => {
+    await saveCollection('products', [product()])
+    await renderApp()
+    goTo('Inventario')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Ajustar stock de Coca-Cola 600 ml' }))
+    let prompt = await screen.findByRole('dialog', { name: 'Ingresar contraseña' })
+    expect(screen.queryByRole('dialog', { name: 'Ajustar stock' })).toBeNull()
+    await unlockPassword(prompt, '9999')
+    expect(within(prompt).getByRole('alert').textContent).toContain('Contraseña incorrecta')
+    expect(screen.queryByRole('dialog', { name: 'Ajustar stock' })).toBeNull()
+
+    await unlockPassword(prompt, '1234')
+    const adjust = await screen.findByRole('dialog', { name: 'Ajustar stock' })
+    fireEvent.change(within(adjust).getByLabelText('Tipo'), { target: { value: 'disminuir' } })
+    fireEvent.change(within(adjust).getByLabelText('Cantidad*'), { target: { value: '3' } })
+    fireEvent.change(within(adjust).getByLabelText('Motivo* (obligatorio)'), { target: { value: 'Merma' } })
+    fireEvent.click(within(adjust).getByRole('button', { name: 'Aplicar ajuste' }))
+    await waitFor(async () => {
+      expect((await loadDatabase()).products[0].stock).toBe(7)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Registrar entrada de Coca-Cola 600 ml' }))
+    prompt = await screen.findByRole('dialog', { name: 'Ingresar contraseña' })
+    await unlockPassword(prompt, '1234')
+    const entry = await screen.findByRole('dialog', { name: 'Registrar entrada' })
+    fireEvent.change(within(entry).getByLabelText('Cantidad*'), { target: { value: '5' } })
+    fireEvent.click(within(entry).getByRole('button', { name: 'Registrar entrada' }))
+    await waitFor(async () => {
+      const snapshot = await loadDatabase()
+      expect(snapshot.products[0].stock).toBe(12)
+      expect(snapshot.activity.some((a) => a.text.includes('Ajuste Coca-Cola 600 ml: -3'))).toBe(true)
+      expect(snapshot.activity.some((a) => a.text.includes('Ajuste Coca-Cola 600 ml: +5'))).toBe(true)
+    })
+  })
+
+  it('elimina un producto solo con contraseña y confirmación, limpiando combos y conservando ventas', async () => {
+    const otro = product({ id: 'p-test-2', name: 'Leche Entera', barcode: '7501000000002', supplier: 'Lácteos SA' })
+    await saveCollection('products', [product(), otro])
+    await saveCollection('combos', [{ id: 'combo-1', name: 'Combo Desayuno', products: ['Coca-Cola 600 ml', 'Leche Entera'], price: 30, status: 'activo' }])
+    await saveCollection('sales', [seededSale()])
+    await renderApp()
+    goTo('Inventario')
+
+    const openDeletePrompt = async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Acciones de Coca-Cola 600 ml' }))
+      const actions = await screen.findByRole('dialog', { name: 'Acciones de Coca-Cola 600 ml' })
+      fireEvent.click(within(actions).getByRole('button', { name: 'Eliminar producto' }))
+      return await screen.findByRole('dialog', { name: 'Ingresar contraseña' })
+    }
+
+    let prompt = await openDeletePrompt()
+    await unlockPassword(prompt, '0000')
+    expect(within(prompt).getByRole('alert').textContent).toContain('Contraseña incorrecta')
+    await unlockPassword(prompt, '1234')
+    let confirm = await screen.findByRole('dialog', { name: 'Confirmar eliminación de producto' })
+    expect(within(confirm).getByText(/Coca-Cola 600 ml/)).toBeTruthy()
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Cancelar' }))
+    expect((await loadDatabase()).products).toHaveLength(2)
+
+    prompt = await openDeletePrompt()
+    await unlockPassword(prompt, '1234')
+    confirm = await screen.findByRole('dialog', { name: 'Confirmar eliminación de producto' })
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Eliminar producto' }))
+
+    await screen.findByText('Producto eliminado: Coca-Cola 600 ml')
+    await waitFor(async () => {
+      const snapshot = await loadDatabase()
+      expect(snapshot.products.map((p) => p.id)).toEqual(['p-test-2'])
+      expect(snapshot.combos[0].products).toEqual(['Leche Entera'])
+      expect(snapshot.sales).toHaveLength(1)
+      expect(snapshot.activity.some((a) => a.text.includes('Producto eliminado: Coca-Cola 600 ml'))).toBe(true)
+    })
+  })
+
+  it('cambia la contraseña desde Configuración y la nueva contraseña protege las existencias', async () => {
+    await saveCollection('products', [product()])
+    await renderApp()
+    fireEvent.click(screen.getByRole('button', { name: 'Configuración' }))
+
+    const heading = await screen.findByRole('heading', { name: 'Seguridad' })
+    const card = heading.closest('article')!
+    expect(within(card).getByText(/Contraseña inicial:/).textContent).toContain('1234')
+    fireEvent.change(within(card).getByLabelText('Contraseña actual*'), { target: { value: '1234' } })
+    fireEvent.change(within(card).getByLabelText('Nueva contraseña*'), { target: { value: '5678' } })
+    fireEvent.change(within(card).getByLabelText('Confirmar nueva contraseña*'), { target: { value: '5678' } })
+    fireEvent.click(within(card).getByRole('button', { name: 'Guardar contraseña' }))
+    await screen.findByText('Contraseña de administrador actualizada.')
+    await waitFor(async () => {
+      expect((await loadDatabase()).meta.adminPassword).toBe('5678')
+    })
+
+    goTo('Inventario')
+    fireEvent.click(screen.getByRole('button', { name: 'Ajustar stock de Coca-Cola 600 ml' }))
+    const prompt = await screen.findByRole('dialog', { name: 'Ingresar contraseña' })
+    await unlockPassword(prompt, '1234')
+    expect(within(prompt).getByRole('alert').textContent).toContain('Contraseña incorrecta')
+    await unlockPassword(prompt, '5678')
+    expect(await screen.findByRole('dialog', { name: 'Ajustar stock' })).toBeTruthy()
+  })
+
+  it('rechaza nombres de proveedor con código de barras pegado en proveedores y compras', async () => {
+    await saveCollection('products', [product()])
+    await renderApp()
+    goTo('Inventario')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Nuevo proveedor' }))
+    let dialog = await screen.findByRole('dialog', { name: 'Nuevo proveedor' })
+    fireEvent.change(within(dialog).getByLabelText('Nombre*'), { target: { value: 'CHEDRAUI7501073845305' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar proveedor' }))
+    await screen.findByText(/El nombre del proveedor no puede incluir un código de barras/)
+    expect((await loadDatabase()).suppliers).toHaveLength(0)
+    fireEvent.change(within(dialog).getByLabelText('Nombre*'), { target: { value: 'CHEDRAUI' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Agregar proveedor' }))
+    await screen.findByText('Proveedor registrado: CHEDRAUI')
+    await waitFor(async () => {
+      expect((await loadDatabase()).suppliers.map((s) => s.name)).toEqual(['CHEDRAUI'])
+    })
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Productos' }))
+    await screen.findByText('Productos a comprar')
+    fireEvent.click(screen.getByRole('button', { name: 'Nueva compra' }))
+    dialog = await screen.findByRole('dialog', { name: 'Nueva compra' })
+    fireEvent.change(within(dialog).getByLabelText(/Producto \(marca, nombre o código de barras\)/), { target: { value: 'Coca-Cola' } })
+    await within(dialog).findByText('Seleccionado: Coca-Cola 600 ml')
+    fireEvent.change(within(dialog).getByLabelText('Proveedor*'), { target: { value: 'CHEDRAUI7501073845305' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Recibir compra' }))
+    await screen.findByText('El nombre del proveedor no puede incluir un código de barras. Revisa que el escáner no haya escrito en el campo de proveedor.')
+    expect(screen.getByRole('dialog', { name: 'Nueva compra' })).toBeTruthy()
+    let snapshot = await loadDatabase()
+    expect(snapshot.purchases).toHaveLength(0)
+    expect(snapshot.suppliers.map((s) => s.name)).toEqual(['CHEDRAUI'])
+    expect(snapshot.products[0].stock).toBe(10)
+
+    fireEvent.change(within(dialog).getByLabelText('Proveedor*'), { target: { value: 'CHEDRAUI' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Recibir compra' }))
+    await screen.findByText(/Compra COMP-00001 recibida/)
+    await waitFor(async () => {
+      snapshot = await loadDatabase()
+      expect(snapshot.purchases).toHaveLength(1)
+      expect(snapshot.purchases[0].supplier).toBe('CHEDRAUI')
+      expect(snapshot.products[0].stock).toBe(11)
+    })
+  })
+})
+
 describe('GarPoz — eliminar compras, cortes, IVA y reporte imprimible', () => {
   const makePurchase = (overrides: Partial<Purchase> = {}): Purchase => ({
     id: 'comp-1', folio: 'COMP-00001', supplier: 'Proveedor Prueba', date: `${TODAY} 09:00`, status: 'recibida', total: 70,

@@ -49,7 +49,7 @@ function payload(data: Partial<CloudPayload['data']> = {}, meta: Partial<CloudPa
   return {
     schemaVersion: SCHEMA_VERSION,
     data: { ...emptyCloudPayload().data, ...data },
-    meta: { printer: null, ticketTemplates: [], ...meta },
+    meta: { printer: null, ticketTemplates: [], adminPassword: '1234', ...meta },
   }
 }
 
@@ -158,7 +158,7 @@ describe('carga útil de la nube', () => {
     const empty = emptyCloudPayload()
     expect(payloadHasUserData(empty)).toBe(false)
     expect(empty.data.products).toEqual([])
-    expect(empty.meta).toEqual({ printer: null, ticketTemplates: [] })
+    expect(empty.meta).toEqual({ printer: null, ticketTemplates: [], adminPassword: '1234' })
     expect(payloadHasUserData(payload({ categories: ['Bebidas'] }))).toBe(true)
     expect(payloadHasUserData(payload({ persons: [{ id: 'per-1', name: 'Ana' }] }))).toBe(true)
     expect(payloadHasUserData(payload({ brands: ['Bimbo'] }))).toBe(true)
@@ -239,6 +239,18 @@ describe('mergeCloudPayloads', () => {
     const remote = payload({ persons: [{ id: 'per-1', name: 'Ana María' } as Person] })
     expect(mergeCloudPayloads(base, local, remote).data.persons[0].name).toBe('Ana María')
     expect(mergeCloudPayloads(base, remote, local).data.persons[0].name).toBe('Ana María')
+  })
+
+  it('sincroniza la contraseña de administrador y resuelve conflictos de forma determinista', () => {
+    const base = payload({}, { adminPassword: '1234' })
+    const remoteSame = payload({}, { adminPassword: '1234' })
+    expect(mergeCloudPayloads(base, payload({}, { adminPassword: '5678' }), remoteSame).meta.adminPassword).toBe('5678')
+    // Un cambio remoto se adopta si el dispositivo local no la cambió.
+    expect(mergeCloudPayloads(base, payload({}, { adminPassword: '1234' }), payload({}, { adminPassword: '9876' })).meta.adminPassword).toBe('9876')
+    // Si ambos cambiaron a contraseñas distintas, el resultado es el mismo en todos los dispositivos.
+    const a = mergeCloudPayloads(base, payload({}, { adminPassword: '1111' }), payload({}, { adminPassword: '2222' })).meta.adminPassword
+    const b = mergeCloudPayloads(base, payload({}, { adminPassword: '2222' }), payload({}, { adminPassword: '1111' })).meta.adminPassword
+    expect(a).toBe(b)
   })
 
   it('renumera folios duplicados de ventas, compras y cortes de forma determinista', () => {

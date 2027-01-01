@@ -12,6 +12,7 @@ import type {
 } from '../types'
 import { normalizeProductUnit } from '../lib/units'
 import { isValidDateOnly, normalizeBrandCatalog } from '../lib/brands'
+import { normalizeAdminPassword } from '../lib/security'
 
 /**
  * Base de datos de producción de GarPoz (IndexedDB).
@@ -103,6 +104,7 @@ export type DatabaseSnapshot = CollectionMap & {
   meta: {
     printer: PrinterSettings | null
     ticketTemplates: TicketTemplate[]
+    adminPassword: string
     initializedAt: string | null
     /** Preferencia local de impresora (no se mezcla con la nube). */
     printerDeviceName?: string
@@ -122,6 +124,7 @@ export type GarpozBackup = {
   meta: {
     printer: PrinterSettings | null
     ticketTemplates: TicketTemplate[]
+    adminPassword: string
   }
 }
 
@@ -405,7 +408,7 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     await saveMetaValue('initializedAt', initializedAt)
     await saveMetaValue('schemaVersion', SCHEMA_VERSION)
   }
-  const [rawProducts, sales, purchases, cuts, activity, persons, combos, suppliers, categoryRows, brandRows, printer, ticketTemplates, printerDeviceName, posDraftRaw, autoBackupAt] = await Promise.all([
+  const [rawProducts, sales, purchases, cuts, activity, persons, combos, suppliers, categoryRows, brandRows, printer, ticketTemplates, adminPasswordRaw, printerDeviceName, posDraftRaw, autoBackupAt] = await Promise.all([
     getAllFromStore<Product>(db, 'products'),
     getAllFromStore<Sale>(db, 'sales'),
     getAllFromStore<Purchase>(db, 'purchases'),
@@ -418,6 +421,7 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     getAllFromStore<{ name: string }>(db, 'brands'),
     getMetaValue<PrinterSettings>(db, 'printer'),
     getMetaValue<TicketTemplate[]>(db, 'ticketTemplates'),
+    getMetaValue<unknown>(db, 'adminPassword'),
     getMetaValue<string>(db, 'printerDeviceName'),
     getMetaValue<unknown>(db, 'posDraft'),
     getMetaValue<string>(db, 'autoBackupAt'),
@@ -457,6 +461,7 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     meta: {
       printer: isRecord(printer) ? (printer as PrinterSettings) : null,
       ticketTemplates: migratingTemplates(ticketTemplates),
+      adminPassword: normalizeAdminPassword(adminPasswordRaw),
       initializedAt,
       printerDeviceName: typeof printerDeviceName === 'string' ? printerDeviceName : undefined,
       posDraft: parsePosDraft(posDraftRaw),
@@ -639,7 +644,7 @@ export function saveCollection<K extends CollectionStore>(storeName: K, items: C
 
 export function buildBackup(
   data: CollectionMap,
-  meta: { printer: PrinterSettings; ticketTemplates: TicketTemplate[] },
+  meta: { printer: PrinterSettings; ticketTemplates: TicketTemplate[]; adminPassword?: string },
 ): GarpozBackup {
   return {
     format: BACKUP_FORMAT,
@@ -660,6 +665,7 @@ export function buildBackup(
     meta: {
       printer: meta.printer,
       ticketTemplates: meta.ticketTemplates,
+      adminPassword: normalizeAdminPassword(meta.adminPassword),
     },
   }
 }
@@ -801,6 +807,7 @@ export function parseBackup(input: unknown): GarpozBackup {
     meta: {
       printer: isRecord(printerRaw) ? (printerRaw as unknown as PrinterSettings) : null,
       ticketTemplates: migratingTemplates(templatesRaw),
+      adminPassword: normalizeAdminPassword(metaIn.adminPassword),
     },
   }
 }
@@ -844,6 +851,7 @@ export async function restoreDatabase(backup: GarpozBackup): Promise<void> {
       const metaStore = tx.objectStore('meta')
       metaStore.put({ key: 'printer', value: backup.meta.printer })
       metaStore.put({ key: 'ticketTemplates', value: backup.meta.ticketTemplates })
+      metaStore.put({ key: 'adminPassword', value: normalizeAdminPassword(backup.meta.adminPassword) })
       metaStore.put({ key: 'schemaVersion', value: SCHEMA_VERSION })
       metaStore.put({ key: 'restoredAt', value: new Date().toISOString() })
       metaStore.put({ key: 'initializedAt', value: new Date().toISOString() })

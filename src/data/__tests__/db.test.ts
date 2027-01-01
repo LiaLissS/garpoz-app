@@ -284,7 +284,8 @@ describe('marcas, prioridad y caducidad en la base de datos', () => {
       categories: ['Botanas'],
       brands: ['Ruffles', 'ruffles', 'Bimbo'],
     }
-    const backup = parseBackup(buildBackup(data, { printer: DEFAULT_PRINTER, ticketTemplates: [] }))
+    const backup = parseBackup(buildBackup(data, { printer: DEFAULT_PRINTER, ticketTemplates: [], adminPassword: '2468' }))
+    expect(backup.meta.adminPassword).toBe('2468')
     expect(backup.data.brands).toEqual(['Bimbo', 'Ruffles'])
     expect(backup.data.products.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles'])
     expect(backup.data.products[0]).toMatchObject({ priority: 2, createdAt: '2026-12-01T10:00:00.000Z' })
@@ -292,6 +293,7 @@ describe('marcas, prioridad y caducidad en la base de datos', () => {
 
     await restoreDatabase(backup)
     const snapshot = await loadDatabase()
+    expect(snapshot.meta.adminPassword).toBe('2468')
     expect(snapshot.brands).toEqual(['Bimbo', 'Ruffles'])
     expect(snapshot.products.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles'])
     expect(snapshot.purchases[0].lines[0].expiryDate).toBe('2027-01-15')
@@ -375,6 +377,10 @@ describe('parseBackup', () => {
     const parsed = parseBackup(wrap())
     expect(parsed.data.products).toHaveLength(1)
     expect(parsed.data.sales[0].folio).toBe('V-00001')
+    // Respaldos anteriores sin contraseña usan la contraseña inicial.
+    expect(parsed.meta.adminPassword).toBe('1234')
+    const withPassword = parseBackup(wrap(validData, { meta: { printer: null, ticketTemplates: [], adminPassword: ' 9876 ' } }))
+    expect(withPassword.meta.adminPassword).toBe('9876')
     const minimal = parseBackup(wrap({ products: [], categories: ['  Bebidas  ', 'Bebidas'] }))
     expect(minimal.data.categories).toEqual(['Bebidas', 'Bebidas'])
   })

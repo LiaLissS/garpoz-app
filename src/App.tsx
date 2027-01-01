@@ -21,6 +21,10 @@ import { buildSaleTicketHtml, buildSampleTicketHtml, injectPrintBaseStyle, print
 import { buildReportHtml, type ReportPrintData } from './lib/report'
 import { PRODUCT_UNITS, normalizeProductUnit } from './lib/units'
 import { brandKey, isValidDateOnly, productTitle } from './lib/brands'
+import {
+  DEFAULT_ADMIN_PASSWORD, MIN_ADMIN_PASSWORD_LENGTH, isValidAdminPassword, normalizeAdminPassword,
+  supplierNameHasBarcode,
+} from './lib/security'
 import type { ActivityItem, AlertItem, AlertLevel, CashCut, Combo, Person, PrinterSettings, Product, Purchase, Sale, SaleLine, Supplier, TicketTemplate } from './types'
 
 type NavKey = 'dashboard' | 'pos' | 'ventas' | 'productos' | 'compras' | 'proveedores' | 'combos' | 'por_pagar' | 'reportes' | 'caja' | 'configuracion'
@@ -32,6 +36,7 @@ type Toast = { id: number; kind: ToastKind; text: string }
 type CloudSyncState = 'local' | 'syncing' | 'synced' | 'error'
 type CloudSyncStatus = { state: CloudSyncState; message: string; lastSyncedAt: string | null }
 type PendingCloudJoin = { config: CloudConfig; pulled: CloudPullResult }
+type PasswordAction = { kind: 'stock'; productId: string; mode: 'ajuste' | 'entrada' } | { kind: 'delete'; productId: string }
 
 const LOGO_PATH = `${import.meta.env.BASE_URL}garpoz-logo.png`
 const mxn = (n: number) => n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' })
@@ -259,6 +264,11 @@ export default function App() {
   const [newSupplier, setNewSupplier] = useState({ name: '', visitDays: '' })
   const [showSupplierForm, setShowSupplierForm] = useState(false)
   const [editingSupplierId, setEditingSupplierId] = useState<string | null>(null)
+  // Seguridad: contraseña de administrador (se sincroniza y se respalda).
+  const [adminPassword, setAdminPassword] = useState(DEFAULT_ADMIN_PASSWORD)
+  const [passwordCurrent, setPasswordCurrent] = useState('')
+  const [passwordNew, setPasswordNew] = useState('')
+  const [passwordConfirm, setPasswordConfirm] = useState('')
   const [printer, setPrinter] = useState<PrinterSettings>(DEFAULT_PRINTER)
   const [printerDraft, setPrinterDraft] = useState<PrinterSettings>(DEFAULT_PRINTER)
   const [ivaCustomMode, setIvaCustomMode] = useState(false)
@@ -330,6 +340,10 @@ export default function App() {
   const [actionProductId, setActionProductId] = useState<string | null>(null)
   const [quickPrice, setQuickPrice] = useState('')
   const [quickCost, setQuickCost] = useState('')
+  const [passwordPrompt, setPasswordPrompt] = useState<PasswordAction | null>(null)
+  const [passwordPromptValue, setPasswordPromptValue] = useState('')
+  const [passwordPromptError, setPasswordPromptError] = useState('')
+  const [productToDeleteId, setProductToDeleteId] = useState<string | null>(null)
   const [purchaseToDeleteId, setPurchaseToDeleteId] = useState<string | null>(null)
   const [cutToDeleteId, setCutToDeleteId] = useState<string | null>(null)
   const [purchaseForm, setPurchaseForm] = useState({ supplier: '', date: TODAY, status: 'recibida' as 'recibida' | 'borrador', lines: [{ productId: '', lookup: '', quantity: 1, unitCost: 0, expiryDate: '' }] as PurchaseFormLine[] })
@@ -385,14 +399,14 @@ export default function App() {
 
   // Referencias para la sincronización multidispositivo (siempre leen el estado más reciente).
   const hydratedRef = useRef(false)
-  const stateRef = useRef({ products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates })
+  const stateRef = useRef({ products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates, adminPassword })
   const cloudRef = useRef<{ config: CloudConfig | null; base: CloudPayload | null; revision: number }>({ config: null, base: null, revision: 0 })
   const syncRunningRef = useRef(false)
   const syncAgainRef = useRef(false)
   const syncWaitersRef = useRef<((ok: boolean) => void)[]>([])
   const cloudActionLockRef = useRef(false)
   hydratedRef.current = hydrated
-  stateRef.current = { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates }
+  stateRef.current = { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates, adminPassword }
   printerRef.current = printer
   printerDraftRef.current = printerDraft
 
@@ -474,6 +488,7 @@ export default function App() {
     ? findProductByBarcode(purchaseNewProduct.barcode)
     : null
   const purchaseToDelete = purchaseToDeleteId ? purchases.find((pu) => pu.id === purchaseToDeleteId) || null : null
+  const productToDelete = productToDeleteId ? products.find((p) => p.id === productToDeleteId) || null : null
   const cutToDelete = cutToDeleteId ? cuts.find((c) => c.id === cutToDeleteId) || null : null
 
   const cartSubtotal = cart.reduce((s, l) => s + l.price * l.quantity, 0)
@@ -627,7 +642,7 @@ export default function App() {
         categories: s.categories,
         brands: s.brands,
       },
-      { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates },
+      { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates, adminPassword: s.adminPassword },
     )
   }
 
@@ -1117,6 +1132,10 @@ export default function App() {
   function resolveSupplier(rawName: string): string | null {
     const name = rawName.trim()
     if (!name) { notify('warning', 'Selecciona o escribe un proveedor.'); return null }
+    if (supplierNameHasBarcode(name)) {
+      notify('warning', 'El nombre del proveedor no puede incluir un código de barras. Revisa que el escáner no haya escrito en el campo de proveedor.', 6500)
+      return null
+    }
     const existing = suppliers.find((s) => s.name.toLowerCase() === name.toLowerCase())
     if (existing) return existing.name
     setSuppliers((prev) => prev.some((s) => s.name.toLowerCase() === name.toLowerCase()) ? prev : [...prev, { id: makeId('sup'), name }])
@@ -1311,6 +1330,86 @@ export default function App() {
     pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: p.barcode || p.id, amount: 0, text: `Precio/costo actualizado: ${p.name} — precio ${mxn(p.salePrice)} → ${mxn(nextPrice)}, costo ${mxn(p.cost)} → ${mxn(nextCost)}` })
     notify('success', `Precio y costo actualizados: ${p.name}`)
     setActionProductId(null)
+  }
+
+  /** Pide la contraseña de administrador antes de ajustar existencias o eliminar un producto. */
+  function requestPassword(action: PasswordAction) {
+    setPasswordPromptValue('')
+    setPasswordPromptError('')
+    setPasswordPrompt(action)
+  }
+
+  function closePasswordPrompt() {
+    setPasswordPrompt(null)
+    setPasswordPromptValue('')
+    setPasswordPromptError('')
+  }
+
+  function confirmPasswordPrompt() {
+    const action = passwordPrompt
+    if (!action) return
+    if (passwordPromptValue.trim() !== normalizeAdminPassword(adminPassword)) {
+      setPasswordPromptError('Contraseña incorrecta. Inténtalo de nuevo.')
+      setPasswordPromptValue('')
+      return
+    }
+    closePasswordPrompt()
+    if (action.kind === 'stock') {
+      const product = products.find((x) => x.id === action.productId)
+      if (!product) return
+      setAdjustProductId(product.id)
+      setAdjustMode(action.mode)
+      setAdjustQty('')
+      setAdjustReason(action.mode === 'entrada' ? 'Compra / entrada de producto' : '')
+      setAdjustType('aumentar')
+    } else {
+      setProductToDeleteId(action.productId)
+    }
+  }
+
+  function confirmDeleteProduct() {
+    const p = products.find((x) => x.id === productToDeleteId)
+    if (!p) { setProductToDeleteId(null); return }
+    const title = productTitle(p)
+    setProducts((prev) => prev.filter((x) => x.id !== p.id))
+    // Los combos guardan productos por nombre; se quita el producto eliminado del combo.
+    setCombos((prev) => prev.map((c) => c.products.includes(p.name)
+      ? { ...c, products: c.products.filter((name) => name !== p.name) }
+      : c))
+    setCart((prev) => prev.filter((line) => line.productId !== p.id && !(line.isCombo && line.comboItems?.some((item) => item.productId === p.id))))
+    setPurchaseForm((f) => ({
+      ...f,
+      lines: f.lines.map((line) => line.productId === p.id ? { ...line, productId: '', lookup: '' } : line),
+    }))
+    pushActivity({
+      id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro',
+      detail: 'Registro: producto', ref: p.barcode || p.id, amount: 0,
+      text: `Producto eliminado: ${title}${p.barcode ? ' (' + p.barcode + ')' : ''} · proveedor ${p.supplier || '—'} · stock ${p.stock}`,
+    })
+    notify('success', `Producto eliminado: ${title}`)
+    setProductToDeleteId(null)
+  }
+
+  function saveAdminPassword() {
+    const current = passwordCurrent.trim()
+    if (current !== normalizeAdminPassword(adminPassword)) {
+      notify('warning', 'La contraseña actual no es correcta.'); return
+    }
+    const next = passwordNew.trim()
+    if (!isValidAdminPassword(next)) {
+      notify('warning', `La nueva contraseña debe tener al menos ${MIN_ADMIN_PASSWORD_LENGTH} caracteres.`); return
+    }
+    if (next !== passwordConfirm.trim()) {
+      notify('warning', 'La confirmación no coincide con la nueva contraseña.'); return
+    }
+    if (next === normalizeAdminPassword(adminPassword)) {
+      notify('info', 'La contraseña no cambió.'); setPasswordCurrent(''); setPasswordNew(''); setPasswordConfirm(''); return
+    }
+    setAdminPassword(next)
+    setPasswordCurrent('')
+    setPasswordNew('')
+    setPasswordConfirm('')
+    notify('success', 'Contraseña de administrador actualizada.')
   }
 
   function cancelSale(saleId: string) {
@@ -1624,6 +1723,7 @@ export default function App() {
     }
     setIvaCustomMode(false)
     setCustomTemplates(snapshot.meta.ticketTemplates)
+    setAdminPassword(normalizeAdminPassword(snapshot.meta.adminPassword))
   }
 
   // Base de datos de producción (IndexedDB): carga inicial y guardado automático.
@@ -1708,6 +1808,10 @@ export default function App() {
     if (!hydrated) return
     saveMetaValue('ticketTemplates', customTemplates).catch(reportStorageError)
   }, [hydrated, customTemplates, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
+    saveMetaValue('adminPassword', adminPassword).catch(reportStorageError)
+  }, [hydrated, adminPassword, persistRetry])
 
   // Fecha local reactiva (cambio de día con la app abierta).
   useEffect(() => {
@@ -1738,7 +1842,7 @@ export default function App() {
     if (!hydrated) return
     autoBackupDirtyRef.current = true
     scheduleAutoBackup(700)
-  }, [hydrated, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates])
+  }, [hydrated, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates, adminPassword])
 
   // Último intento de respaldo al cerrar la ventana de Windows (si hubo cambios pendientes).
   useEffect(() => {
@@ -1816,7 +1920,7 @@ export default function App() {
         categories: s.categories,
         brands: s.brands,
       },
-      { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates },
+      { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates, adminPassword: s.adminPassword },
     )
   }
 
@@ -1826,6 +1930,7 @@ export default function App() {
       meta: {
         printer: payload.meta.printer,
         ticketTemplates: payload.meta.ticketTemplates,
+        adminPassword: payload.meta.adminPassword,
         initializedAt: null,
       },
     }, false, { keepUnsavedPrinter: true })
@@ -2250,7 +2355,7 @@ export default function App() {
       if (!base || !payloadsEqual(base, local)) void runCloudSync(false)
     }, 900)
     return () => window.clearTimeout(timer)
-  }, [hydrated, cloudConfig, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates])
+  }, [hydrated, cloudConfig, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates, adminPassword])
 
   // Enlace para otro dispositivo: https://.../#nube=<código> (al abrir o al pegar el enlace en la misma pestaña)
   useEffect(() => {
@@ -2404,6 +2509,10 @@ export default function App() {
   function addSupplier() {
     const name = newSupplier.name.trim()
     if (!name) { notify('warning', 'Escribe el nombre del proveedor.'); return }
+    if (supplierNameHasBarcode(name)) {
+      notify('warning', 'El nombre del proveedor no puede incluir un código de barras. Escribe solo el nombre, por ejemplo CHEDRAUI.', 6500)
+      return
+    }
     if (suppliers.some((s) => s.id !== editingSupplierId && s.name.toLowerCase() === name.toLowerCase())) { notify('warning', `El proveedor "${name}" ya existe.`); return }
     const data = {
       name,
@@ -2667,7 +2776,7 @@ export default function App() {
           activity: snapshot.activity, persons: snapshot.persons, combos: snapshot.combos, suppliers: snapshot.suppliers,
           categories: snapshot.categories, brands: snapshot.brands || [],
         },
-        { printer: restoredPrinter, ticketTemplates: snapshot.meta.ticketTemplates },
+        { printer: restoredPrinter, ticketTemplates: snapshot.meta.ticketTemplates, adminPassword: snapshot.meta.adminPassword },
       )
       const cfg = cloudRef.current.config
       if (cfg) {
@@ -3684,10 +3793,10 @@ export default function App() {
                                 <span className="material-symbols-outlined text-title-md" aria-hidden="true">more_horiz</span>
                                 <span>Acciones</span>
                               </button>
-                              <button type="button" title="Ajustar stock" aria-label={`Ajustar stock de ${p.name}`} onClick={()=>{ setAdjustProductId(p.id); setAdjustMode('ajuste'); setAdjustQty(''); setAdjustReason(''); setAdjustType('aumentar') }} className="inline-flex items-center justify-center w-9 h-9 rounded border border-outline-variant text-on-surface hover:bg-surface-container">
+                              <button type="button" title="Ajustar stock (pide contraseña)" aria-label={`Ajustar stock de ${p.name}`} onClick={()=>requestPassword({ kind: 'stock', productId: p.id, mode: 'ajuste' })} className="inline-flex items-center justify-center w-9 h-9 rounded border border-outline-variant text-on-surface hover:bg-surface-container">
                                 <span className="material-symbols-outlined text-title-md" aria-hidden="true">tune</span>
                               </button>
-                              <button type="button" title="Registrar entrada" aria-label={`Registrar entrada de ${p.name}`} onClick={()=>{ setAdjustProductId(p.id); setAdjustMode('entrada'); setAdjustQty(''); setAdjustReason('Compra / entrada de producto'); setAdjustType('aumentar') }} className="inline-flex items-center justify-center w-9 h-9 rounded bg-success text-on-success hover:opacity-90">
+                              <button type="button" title="Registrar entrada (pide contraseña)" aria-label={`Registrar entrada de ${p.name}`} onClick={()=>requestPassword({ kind: 'stock', productId: p.id, mode: 'entrada' })} className="inline-flex items-center justify-center w-9 h-9 rounded bg-success text-on-success hover:opacity-90">
                                 <span className="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
                               </button>
                             </div>
@@ -3964,10 +4073,16 @@ export default function App() {
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
-                        <button type="button" onClick={() => openEditProduct(p)} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95">
-                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">edit</span>
-                          <span>Editar información del producto</span>
-                        </button>
+                        <div className="flex flex-wrap items-center gap-gutter-sm">
+                          <button type="button" onClick={() => openEditProduct(p)} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95">
+                            <span className="material-symbols-outlined text-title-md" aria-hidden="true">edit</span>
+                            <span>Editar información del producto</span>
+                          </button>
+                          <button type="button" onClick={() => { setActionProductId(null); requestPassword({ kind: 'delete', productId: p.id }) }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-error text-error font-label text-label-md hover:bg-error-container">
+                            <span className="material-symbols-outlined text-title-md" aria-hidden="true">delete</span>
+                            <span>Eliminar producto</span>
+                          </button>
+                        </div>
                         <button type="button" onClick={() => setActionProductId(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
                       </div>
                     </div>
@@ -3976,7 +4091,7 @@ export default function App() {
               })()}
 
               {adjustProductId && (() => { const p = products.find(x=>x.id===adjustProductId); if(!p) return null; const qty = Number(adjustQty||0); const next = adjustType==='aumentar' ? p.stock + qty : adjustType==='disminuir' ? p.stock - qty : qty; return (
-                <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true">
+                <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label={adjustMode === 'entrada' ? 'Registrar entrada' : 'Ajustar stock'}>
                   <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
                     <h3 className="font-title text-title-lg text-on-surface">{adjustMode === 'entrada' ? 'Registrar entrada' : 'Ajustar stock'} — {productTitle(p)}</h3>
                     <p className="font-body text-body-md text-on-surface-variant">Stock actual: <span className="font-mono text-on-surface">{p.stock}</span></p>
@@ -4769,6 +4884,31 @@ export default function App() {
                     <p className="font-body text-body-sm text-on-surface-variant">Ticket completo a escala (ejemplo con combo). Impresora: <span className="font-medium text-on-surface">{desktopApi ? (printers.find((p) => p.name === printerDraft.deviceName)?.displayName || (printerDraft.deviceName ? printerDraft.deviceName : AUTO_DEFAULT_PRINTER_NAME)) : (printerDraft.name.trim() || '—')}</span> · <span className="font-medium text-on-surface">{previewCopies}</span> copia(s).</p>
                   </aside>
                 </div>
+              </article>
+
+              {/* Seguridad */}
+              <article className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
+                <div>
+                  <h3 className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
+                    <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">lock</span>
+                    <span>Seguridad</span>
+                  </h3>
+                  <p className="font-body text-body-sm text-on-surface-variant">La contraseña de administrador se pide para eliminar productos y para modificar existencias (agregar, restar o conteo físico). Se sincroniza con los dispositivos conectados a la base compartida.</p>
+                </div>
+                <form onSubmit={(e) => { e.preventDefault(); saveAdminPassword() }} className="flex flex-col gap-gutter-sm">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-gutter-sm">
+                    <Input label="Contraseña actual*" type="password" value={passwordCurrent} onChange={setPasswordCurrent} required />
+                    <Input label="Nueva contraseña*" type="password" value={passwordNew} onChange={setPasswordNew} required />
+                    <Input label="Confirmar nueva contraseña*" type="password" value={passwordConfirm} onChange={setPasswordConfirm} required />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-gutter-sm">
+                    <button type="submit" className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:opacity-90">
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">save</span>
+                      <span>Guardar contraseña</span>
+                    </button>
+                    <p className="font-body text-body-sm text-on-surface-variant">Contraseña inicial: <span className="font-mono font-medium text-on-surface">{DEFAULT_ADMIN_PASSWORD}</span> · mínimo {MIN_ADMIN_PASSWORD_LENGTH} caracteres. Cámbiala aquí cuando quieras.</p>
+                  </div>
+                </form>
               </article>
 
               {/* Catálogos */}
@@ -5608,6 +5748,79 @@ export default function App() {
             <div className="flex flex-wrap justify-end gap-gutter-sm">
               <button type="button" onClick={() => setCutToDeleteId(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
               <button type="button" onClick={confirmDeleteCut} className="px-gutter-md py-gutter-sm rounded bg-error text-on-error font-label text-label-md">Eliminar corte</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {passwordPrompt && (() => {
+        const action = passwordPrompt
+        const product = products.find((p) => p.id === action.productId)
+        if (!product) return null
+        const title = productTitle(product)
+        const isDelete = action.kind === 'delete'
+        return (
+          <div className="fixed inset-0 z-[90] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Ingresar contraseña" onClick={(e) => { if (e.target === e.currentTarget) closePasswordPrompt() }}>
+            <form onSubmit={(e) => { e.preventDefault(); confirmPasswordPrompt() }} className="w-full max-w-md rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+              <div className="flex items-start justify-between gap-gutter-sm">
+                <div className="flex items-start gap-gutter-sm min-w-0">
+                  <span className="inline-flex items-center justify-center w-10 h-10 rounded bg-primary-95 text-primary shrink-0" aria-hidden="true">
+                    <span className="material-symbols-outlined text-title-lg">lock</span>
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="font-title text-title-lg text-on-surface">Ingresar contraseña</h3>
+                    <p className="font-body text-body-sm text-on-surface-variant break-words">
+                      {isDelete
+                        ? `Para eliminar "${title}" escribe la contraseña de administrador.`
+                        : `Para ${action.mode === 'entrada' ? 'registrar una entrada de' : 'ajustar las existencias de'} "${title}" escribe la contraseña de administrador.`}
+                    </p>
+                  </div>
+                </div>
+                <button type="button" onClick={closePasswordPrompt} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container shrink-0" aria-label="Cerrar">
+                  <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
+                </button>
+              </div>
+              <label className="flex flex-col gap-gutter-xs">
+                <span className="font-label text-label-sm text-on-surface-variant">Contraseña de administrador*</span>
+                <input
+                  type="password"
+                  autoFocus
+                  value={passwordPromptValue}
+                  onChange={(e) => { setPasswordPromptValue(e.target.value); if (passwordPromptError) setPasswordPromptError('') }}
+                  aria-label="Contraseña de administrador"
+                  autoComplete="current-password"
+                  className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface"
+                />
+              </label>
+              {passwordPromptError && <p role="alert" className="font-body text-body-sm text-error">{passwordPromptError}</p>}
+              <div className="flex flex-wrap justify-end gap-gutter-sm">
+                <button type="button" onClick={closePasswordPrompt} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
+                <button type="submit" className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:opacity-90">Continuar</button>
+              </div>
+            </form>
+          </div>
+        )
+      })()}
+
+      {productToDelete && (
+        <div className="fixed inset-0 z-[90] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Confirmar eliminación de producto" onClick={(e) => { if (e.target === e.currentTarget) setProductToDeleteId(null) }}>
+          <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+            <div>
+              <h3 className="font-title text-title-lg text-on-surface">Confirmar eliminación</h3>
+              <p className="font-body text-body-md text-on-surface">{productTitle(productToDelete)}</p>
+              <p className="font-body text-body-sm text-on-surface-variant">
+                Código: <span className="font-mono">{productToDelete.barcode || '—'}</span> · Proveedor: {productToDelete.supplier || '—'} · Existencias: <span className="font-mono">{productToDelete.stock}</span>
+              </p>
+            </div>
+            <p className="rounded border border-error bg-error-container p-gutter-sm font-body text-body-sm text-on-error-container">
+              Se eliminará permanentemente del inventario, de los combos y del catálogo. Las ventas y compras ya registradas se conservan. Esta acción no se puede deshacer.
+            </p>
+            <div className="flex flex-wrap justify-end gap-gutter-sm">
+              <button type="button" onClick={() => setProductToDeleteId(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
+              <button type="button" onClick={confirmDeleteProduct} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-error text-on-error font-label text-label-md hover:opacity-90">
+                <span className="material-symbols-outlined text-title-md" aria-hidden="true">delete</span>
+                <span>Eliminar producto</span>
+              </button>
             </div>
           </div>
         </div>

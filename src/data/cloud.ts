@@ -2,6 +2,7 @@ import type { PrinterSettings, TicketTemplate } from '../types'
 import { BACKUP_FORMAT, getMetaValue, openDatabase, parseBackup, saveMetaValue, SCHEMA_VERSION, type CollectionMap } from './db'
 import { DEFAULT_CLOUD_CONFIG } from './cloudDefaults'
 import { normalizeBrandCatalog } from '../lib/brands'
+import { normalizeAdminPassword } from '../lib/security'
 
 /**
  * Sincronización multidispositivo de GarPoz usando Supabase (PostgreSQL + PostgREST).
@@ -26,6 +27,7 @@ export type CloudPayload = {
   meta: {
     printer: PrinterSettings | null
     ticketTemplates: TicketTemplate[]
+    adminPassword: string
   }
 }
 
@@ -166,7 +168,7 @@ export function emptyCloudPayload(): CloudPayload {
       categories: [],
       brands: [],
     },
-    meta: { printer: null, ticketTemplates: [] },
+    meta: { printer: null, ticketTemplates: [], adminPassword: normalizeAdminPassword(undefined) },
   }
 }
 
@@ -196,6 +198,7 @@ export function parseCloudPayload(raw: unknown): CloudPayload {
     meta: {
       printer: backup.meta.printer,
       ticketTemplates: backup.meta.ticketTemplates,
+      adminPassword: backup.meta.adminPassword,
     },
   }
 }
@@ -574,6 +577,16 @@ function mergeCategories(base: string[], local: string[], remote: string[]): str
   return result.sort((a, b) => a.localeCompare(b, 'es'))
 }
 
+function mergeAdminPassword(base: string, local: string, remote: string): string {
+  const b = normalizeAdminPassword(base)
+  const l = normalizeAdminPassword(local)
+  const r = normalizeAdminPassword(remote)
+  if (l === r) return l
+  if (l === b) return r
+  if (r === b) return l
+  return pickDeterministic(l, r)
+}
+
 function mergePrinter(
   base: PrinterSettings | null,
   local: PrinterSettings | null,
@@ -667,6 +680,7 @@ export function mergeCloudPayloads(base: CloudPayload, local: CloudPayload, remo
     meta: {
       printer: mergePrinter(base.meta.printer, local.meta.printer, remote.meta.printer),
       ticketTemplates: mergeIdCollection(base.meta.ticketTemplates, local.meta.ticketTemplates, remote.meta.ticketTemplates),
+      adminPassword: mergeAdminPassword(base.meta.adminPassword, local.meta.adminPassword, remote.meta.adminPassword),
     },
   })
 }

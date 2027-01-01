@@ -22,12 +22,12 @@ La app funciona en computadora, tablet y teléfono. En el teléfono se puede ins
 ### Compilar y publicar una versión nueva
 
 ```powershell
-# 1. Sube la versión en package.json (por ejemplo 1.0.3) y compila el instalador
+# 1. Sube la versión en package.json (por ejemplo 1.0.4) y compila el instalador
 npm run build:exe
 # Genera en release/: GarPoz-Setup.exe, GarPoz-Setup.exe.blockmap y latest.yml
 
 # 2. Publica los archivos como Release de GitHub (el actualizador los consulta)
-gh release create v1.0.3 release/GarPoz-Setup.exe release/GarPoz-Setup.exe.blockmap release/latest.yml --title "GarPoz 1.0.3" --notes "Novedades..."
+gh release create v1.0.4 release/GarPoz-Setup.exe release/GarPoz-Setup.exe.blockmap release/latest.yml --title "GarPoz 1.0.4" --notes "Novedades..."
 ```
 
 El nombre de artefacto es fijo (`GarPoz-Setup.exe`), por lo que el enlace `/releases/latest/download/GarPoz-Setup.exe` siempre entrega la última versión y `latest.yml` le indica al actualizador qué versión, tamaño y SHA-512 descargar.
@@ -85,6 +85,9 @@ Luego abre `http://localhost:5173/`.
   - La unidad se elige de una lista (`pieza`, `kg`, `g`, `litro`, `ml`, `paquete`, `caja`); los datos heredados con `grm` o `mil` se interpretan como `g` y `ml`.
   - Cada producto tiene **prioridad de compra** (1 urgente a 5 mínima) y fecha de registro.
   - El botón **Acciones** de cada producto permite corregir precio/costo al momento o editar su información (nombre, categoría, marca, precios, unidad, prioridad, fechas) conservando proveedor, existencias e identificador.
+  - **Eliminar producto:** desde **Acciones → Eliminar producto**. Primero pide la contraseña de administrador y, si es correcta, muestra una confirmación final antes de borrarlo. El producto se quita del inventario, de los combos y del carrito; las ventas, compras y cortes ya registrados se conservan.
+  - **Existencias protegidas:** **Ajustar stock** y **Registrar entrada** piden la contraseña de administrador antes de permitir aumentar, disminuir o hacer un conteo físico.
+  - **Proveedores:** se rechazan los nombres que incluyen un código de barras numérico pegado (por ejemplo, `CHEDRAUI7501073845305`), un error típico cuando el escáner escribe en el campo de proveedor; la app avisa y pide escribir solo el nombre.
   - **Productos a comprar:** lista de reabasto que se separa por proveedor, se filtra por proveedor (incluido “Sin proveedor”) y se ordena por prioridad, nombre o creación; puede mostrar todos los productos activos y el botón **Comprar** precarga proveedor, producto, cantidad sugerida y costo en una compra nueva.
   - **Nueva compra:** formulario rediseñado con encabezado fijo, tarjetas por producto, subtotales, estado recibida/borrador y **fecha de caducidad opcional** por producto. Al recibir la compra se suman existencias, se actualiza el costo y se guarda la caducidad más próxima del producto (también al recibir un borrador). El buscador muestra “Marca · Nombre” y acepta marca, nombre o código de barras.
   - Las compras se pueden eliminar con confirmación: si están recibidas revierte las existencias (y bloquea la eliminación si alguna ya se vendió); los borradores y canceladas se eliminan sin tocar existencias. Las compras canceladas y los borradores quedan registrados en actividad.
@@ -93,7 +96,7 @@ Luego abre `http://localhost:5173/`.
 - **Reportes:** por semana, rango específico e historial completo con gráfica de ventas por año y botón **Imprimir reporte** (periodo, IVA, totales, métodos de pago, top 5 productos y hasta 150 ventas).
 - **Cortes:** corte de caja, historial y detalle; un corte se puede eliminar con confirmación sin modificar las ventas (el corte del día vuelve a estar disponible).
 - **Alertas (barra superior):** aviso de productos caducados y por caducar (14 días antes y al llegar la fecha si aún hay existencias), agotados y con bajo stock. Al pulsar una alerta se abre su detalle con producto, proveedor, existencias, prioridad y fecha, y acciones directas: **Ver en Inventario** (con el producto filtrado), **Registrar compra** y **Usar en combo de salida**. La insignia roja solo aparece cuando hay alertas; no se generan alertas de sobrantes.
-- **Configuración:** IVA (16 % tasa general, 8 % región frontera, 0 % exento u otro porcentaje), catálogos de **categorías**, **marcas** y proveedores (agregar, renombrar y eliminar; al renombrar se actualizan los productos y no se permite eliminar una marca o categoría en uso), impresora, formato HTML del ticket, logo, temporadas, vista previa compacta, base de datos compartida (Supabase) y respaldos.
+- **Configuración:** IVA (16 % tasa general, 8 % región frontera, 0 % exento u otro porcentaje), **Seguridad** (cambiar la contraseña de administrador; inicial `1234`, mínimo 4 caracteres, se sincroniza entre dispositivos y se incluye en los respaldos), catálogos de **categorías**, **marcas** y proveedores (agregar, renombrar y eliminar; al renombrar se actualizan los productos y no se permite eliminar una marca o categoría en uso), impresora, formato HTML del ticket, logo, temporadas, vista previa compacta, base de datos compartida (Supabase) y respaldos.
 
 ## Ticket e impresión
 
@@ -107,7 +110,7 @@ Luego abre `http://localhost:5173/`.
 ## Datos y persistencia
 
 - La app usa una base de datos de producción local en el navegador con **IndexedDB** (`src/data/db.ts`, base `garpoz_production`, esquema v2). No incluye productos, ventas, compras, cortes ni movimientos de prueba: la primera vez arranca vacía y todo lo que registres se guarda automáticamente.
-- Se guardan productos, ventas, compras (con caducidad por línea), cortes, actividad, personas, combos, proveedores, categorías, marcas, impresora, formatos de ticket y temporadas.
+- Se guardan productos, ventas, compras (con caducidad por línea), cortes, actividad, personas, combos, proveedores, categorías, marcas, impresora, formatos de ticket, temporadas y la contraseña de administrador.
 - **Marcas únicas:** al abrir la base, migrar desde v1, restaurar un respaldo o sincronizar con la nube, las marcas repetidas (sin distinguir mayúsculas/minúsculas ni espacios sobrantes) se unifican en una sola dentro del catálogo y en todos los productos; la migración v1 → v2 guarda el resultado en IndexedDB.
 - **Actualizaciones seguras:** las migraciones de esquema solo crean almacenes/índices faltantes y nunca borran datos. Para cambiar el esquema se sube `DB_VERSION`/`SCHEMA_VERSION` en `src/data/db.ts` y se agrega la migración correspondiente sin limpiar almacenes.
 - **Respaldo:** en Configuración → “Base de datos de producción y respaldo” puedes descargar un archivo `.json` con todos los datos y restaurarlo en el mismo u otro navegador/equipo. Restaurar reemplaza los datos actuales (y los de la base compartida si el dispositivo está conectado; la app lo advierte antes de confirmar). Antes de restaurar se guarda automáticamente un respaldo de seguridad.
