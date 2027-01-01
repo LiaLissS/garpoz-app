@@ -17,8 +17,15 @@ import {
   type PosDraft,
 } from '../data/db'
 import { DEFAULT_PRINTER } from '../lib/tickets'
-import { TODAY } from '../data/clock'
+import { isoDate, TODAY } from '../data/clock'
 import type { CashCut, Product, Purchase, Sale } from '../types'
+
+/** Fecha local YYYY-MM-DD a N días de hoy (negativo = pasado). */
+function daysFromToday(days: number): string {
+  const date = new Date(`${TODAY}T00:00:00`)
+  date.setDate(date.getDate() + days)
+  return isoDate(date)
+}
 
 const product = (overrides: Partial<Product> = {}): Product => ({
   id: 'p-test-1', name: 'Coca-Cola 600 ml', barcode: '7501055363513', category: 'Bebidas',
@@ -297,7 +304,7 @@ describe('GarPoz — impresora y respaldo en Configuración', () => {
     const backup = buildBackup(
       {
         products: [product({ stock: 10 })], sales: [], purchases: [], cuts: [], activity: [], persons: [],
-        combos: [], suppliers: [], categories: ['Bebidas'],
+        combos: [], suppliers: [], categories: ['Bebidas'], brands: [],
       },
       { printer: DEFAULT_PRINTER, ticketTemplates: [] },
     )
@@ -376,7 +383,7 @@ describe('GarPoz — productos, acciones rápidas y unidades', () => {
     expect(within(dialog).queryByRole('status')).toBeNull()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Guardar producto' }))
 
-    await screen.findByText(/Producto registrado: Galletas Marías/)
+    await screen.findByText(/Producto registrado: Sabritas · Galletas Marías/)
     await waitFor(async () => {
       const snapshot = await loadDatabase()
       const created = snapshot.products.find((p) => p.barcode === '7509999999999')
@@ -386,6 +393,8 @@ describe('GarPoz — productos, acciones rápidas y unidades', () => {
       })
       expect(snapshot.products).toHaveLength(4)
       expect(snapshot.suppliers.some((s) => s.name === 'Distribuidora Prueba')).toBe(true)
+      // La marca nueva del producto queda registrada en el catálogo de marcas.
+      expect(snapshot.brands).toContain('Sabritas')
     })
 
     // La marca recién creada ya aparece como sugerencia al capturar otro producto.
@@ -730,5 +739,359 @@ describe('GarPoz — funcionamiento sin internet en el navegador', () => {
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Recuperar venta en curso' })).toBeNull())
     expect(await loadPosDraft()).toBeNull()
     expect((await loadDatabase()).sales).toHaveLength(0)
+  })
+})
+
+describe('GarPoz — catálogo de marcas', () => {
+  it('agrega, renombra y elimina marcas; al renombrar actualiza los productos y no deja eliminar marcas en uso', async () => {
+    await saveCollection('products', [
+      product({ id: 'p-1', name: 'Papas Clásicas', barcode: '7503000000001', brand: 'Ruffles', supplier: 'Sabritas SA', category: 'Botanas', stock: 5, minStock: 2 }),
+      product({ id: 'p-2', name: 'Refresco', barcode: '7503000000002', brand: 'Coca-Cola', supplier: 'Coca-Cola FEMSA', category: 'Bebidas' }),
+    ])
+    await renderApp()
+    fireEvent.click(screen.getByRole('button', { name: 'Configuración' }))
+    const card = (await screen.findByText('Marcas')).closest('article') as HTMLElement
+    expect(card).toBeTruthy()
+
+    // Agregar una marca nueva.
+    const brandInput = within(card).getByPlaceholderText('Nueva marca')
+    fireEvent.change(brandInput, { target: { value: 'Gamesa' } })
+    fireEvent.click(within(card).getByRole('button', { name: 'Agregar' }))
+    await screen.findByText('Marca agregada: Gamesa')
+    expect(within(card).getByText('Gamesa')).toBeTruthy()
+    await waitFor(async () => {
+      expect((await loadDatabase()).brands).toEqual(['Coca-Cola', 'Gamesa', 'Ruffles'])
+    })
+
+    // No permite duplicar aunque cambien mayúsculas/minúsculas.
+    fireEvent.change(brandInput, { target: { value: 'gamesa' } })
+    fireEvent.click(within(card).getByRole('button', { name: 'Agregar' }))
+    await screen.findByText('La marca "gamesa" ya existe.')
+    const matches = within(card).getAllByRole('listitem').filter((li) => /gamesa/i.test(li.textContent || ''))
+    expect(matches).toHaveLength(1)
+
+    // Renombrar una marca actualiza el catálogo y los productos que la usan.
+    fireEvent.click(within(card).getByRole('button', { name: 'Editar marca Ruffles' }))
+    const renameInput = within(card).getByLabelText('Nuevo nombre para Ruffles')
+    fireEvent.change(renameInput, { target: { value: 'Ruffles Max' } })
+    fireEvent.click(within(card).getByRole('button', { name: 'Guardar' }))
+    await screen.findByText('Marca actualizada: Ruffles → Ruffles Max')
+    expect(within(card).getByText('Ruffles Max')).toBeTruthy()
+    await waitFor(async () => {
+      const snapshot = await loadDatabase()
+      expect(snapshot.brands).toEqual(['Coca-Cola', 'Gamesa', 'Ruffles Max'])
+      expect(snapshot.products.find((p) => p.id === 'p-1')?.brand).toBe('Ruffles Max')
+    })
+
+    // Una marca en uso no se puede eliminar.
+    fireEvent.click(within(card).getByRole('button', { name: 'Eliminar marca Ruffles Max' }))
+    await screen.findByText('No se puede eliminar "Ruffles Max": 1 producto(s) la usan.')
+    expect(within(card).getByText('Ruffles Max')).toBeTruthy()
+
+    // Una marca sin productos sí se puede eliminar.
+    fireEvent.change(brandInput, { target: { value: 'Aurrera' } })
+    fireEvent.click(within(card).getByRole('button', { name: 'Agregar' }))
+    await screen.findByText('Marca agregada: Aurrera')
+    fireEvent.click(within(card).getByRole('button', { name: 'Eliminar marca Aurrera' }))
+    await screen.findByText('Marca eliminada: Aurrera')
+    await waitFor(async () => {
+      expect((await loadDatabase()).brands).toEqual(['Coca-Cola', 'Gamesa', 'Ruffles Max'])
+    })
+
+    // El inventario muestra "Marca · Nombre" y el catálogo alimenta las sugerencias.
+    goTo('Inventario')
+    const table = await screen.findByRole('table')
+    expect(within(table).getByText('Ruffles Max · Papas Clásicas')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Nuevo producto' }))
+    const brandOptions = Array.from(document.querySelectorAll('#product-brand-options option')).map((o) => (o as HTMLOptionElement).value)
+    expect(brandOptions).toEqual(['Coca-Cola', 'Gamesa', 'Ruffles Max'])
+  })
+})
+
+describe('GarPoz — lista de productos a comprar', () => {
+  it('separa por proveedor, ordena por prioridad, nombre o creación y abre la compra con un clic', async () => {
+    await saveCollection('products', [
+      product({ id: 'p-papas', name: 'Papas', barcode: '7504000000001', brand: 'Ruffles', supplier: 'Sabritas SA', category: 'Botanas', stock: 2, minStock: 5, priority: 3, createdAt: '2026-03-20T10:00:00.000Z', cost: 10, salePrice: 20 }),
+      product({ id: 'p-galletas', name: 'Galletas', barcode: '7504000000002', brand: 'Gamesa', supplier: 'Sabritas SA', category: 'Botanas', stock: 1, minStock: 3, priority: 1, createdAt: '2026-02-10T10:00:00.000Z', cost: 8, salePrice: 16 }),
+      product({ id: 'p-chicharrones', name: 'Chicharrones', barcode: '7504000000003', brand: 'Sabritas', supplier: 'Sabritas SA', category: 'Botanas', stock: 0, minStock: 2, priority: 2, createdAt: '2026-01-05T10:00:00.000Z', cost: 12, salePrice: 22 }),
+      product({ id: 'p-refresco', name: 'Refresco', barcode: '7504000000004', brand: 'Coca-Cola', supplier: 'Coca-Cola FEMSA', category: 'Bebidas', stock: 0, minStock: 4, priority: 1, createdAt: '2026-01-20T10:00:00.000Z', cost: 14, salePrice: 24 }),
+      product({ id: 'p-agua', name: 'Agua', barcode: '7504000000005', supplier: 'Coca-Cola FEMSA', category: 'Bebidas', stock: 10, minStock: 2, priority: 4, createdAt: '2026-04-01T10:00:00.000Z', cost: 6, salePrice: 12 }),
+      product({ id: 'p-chicles', name: 'Chicles', barcode: '7504000000006', supplier: '', category: 'Dulces', stock: 0, minStock: 1, priority: 5, createdAt: '2025-12-01T10:00:00.000Z', cost: 3, salePrice: 6 }),
+    ])
+    await renderApp()
+    goTo('Inventario')
+    const plan = (await screen.findByText('Productos a comprar')).closest('article') as HTMLElement
+    const planOrder = (container: HTMLElement) => within(container)
+      .getAllByRole('button', { name: /^Comprar / })
+      .map((b) => (b.getAttribute('aria-label') || '').replace(/^Comprar /, ''))
+    const sectionLabels = () => within(plan).getAllByRole('region').map((s) => s.getAttribute('aria-label'))
+
+    // Por defecto: solo faltantes (stock <= mínimo), separados por proveedor y ordenados por prioridad.
+    expect(sectionLabels()).toEqual([
+      'Productos a comprar de Coca-Cola FEMSA',
+      'Productos a comprar de Sabritas SA',
+      'Productos a comprar de Sin proveedor',
+    ])
+    let sections = within(plan).getAllByRole('region')
+    expect(planOrder(sections[0])).toEqual(['Coca-Cola · Refresco'])
+    expect(planOrder(sections[1])).toEqual(['Gamesa · Galletas', 'Sabritas · Chicharrones', 'Ruffles · Papas'])
+    expect(planOrder(sections[2])).toEqual(['Chicles'])
+
+    // Ordenar por nombre (A-Z) usa "Marca · Nombre" y no mezcla proveedores.
+    const sortSelect = within(plan).getByLabelText('Ordenar lista de compras')
+    fireEvent.change(sortSelect, { target: { value: 'nombre' } })
+    sections = within(plan).getAllByRole('region')
+    expect(planOrder(sections[1])).toEqual(['Gamesa · Galletas', 'Ruffles · Papas', 'Sabritas · Chicharrones'])
+
+    // Ordenar por creación: primero el registrado más recientemente.
+    fireEvent.change(sortSelect, { target: { value: 'creacion' } })
+    sections = within(plan).getAllByRole('region')
+    expect(planOrder(sections[1])).toEqual(['Ruffles · Papas', 'Gamesa · Galletas', 'Sabritas · Chicharrones'])
+
+    fireEvent.change(sortSelect, { target: { value: 'prioridad' } })
+
+    // Filtrar por proveedor y "Sin proveedor".
+    const supplierSelect = within(plan).getByLabelText('Filtrar por proveedor')
+    fireEvent.change(supplierSelect, { target: { value: 'Sabritas SA' } })
+    expect(sectionLabels()).toEqual(['Productos a comprar de Sabritas SA'])
+    sections = within(plan).getAllByRole('region')
+    expect(planOrder(sections[0])).toEqual(['Gamesa · Galletas', 'Sabritas · Chicharrones', 'Ruffles · Papas'])
+    fireEvent.change(supplierSelect, { target: { value: '__sin__' } })
+    expect(sectionLabels()).toEqual(['Productos a comprar de Sin proveedor'])
+    expect(planOrder(within(plan).getAllByRole('region')[0])).toEqual(['Chicles'])
+    fireEvent.change(supplierSelect, { target: { value: 'todos' } })
+
+    // Mostrar todos los productos activos incluye los que ya tienen stock suficiente.
+    fireEvent.click(within(plan).getByRole('checkbox', { name: 'Mostrar todos los productos activos' }))
+    sections = within(plan).getAllByRole('region')
+    expect(planOrder(sections[0])).toEqual(['Coca-Cola · Refresco', 'Agua'])
+    expect(planOrder(sections[1])).toEqual(['Gamesa · Galletas', 'Sabritas · Chicharrones', 'Ruffles · Papas'])
+
+    // Sin separar por proveedor, la lista se ordena por prioridad, estado de stock y nombre.
+    fireEvent.click(within(plan).getByRole('checkbox', { name: 'Separar por proveedor' }))
+    expect(within(plan).queryAllByRole('region')).toHaveLength(0)
+    expect(planOrder(plan)).toEqual([
+      'Coca-Cola · Refresco', 'Gamesa · Galletas', 'Sabritas · Chicharrones',
+      'Ruffles · Papas', 'Agua', 'Chicles',
+    ])
+
+    // "Comprar" abre Nueva compra con proveedor, producto, cantidad sugerida y costo.
+    fireEvent.click(within(plan).getByRole('button', { name: 'Comprar Ruffles · Papas' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Nueva compra' })
+    expect((within(dialog).getByLabelText('Proveedor*') as HTMLInputElement).value).toBe('Sabritas SA')
+    expect(within(dialog).getByText('Seleccionado: Ruffles · Papas')).toBeTruthy()
+    expect((within(dialog).getByLabelText('Cantidad*') as HTMLInputElement).value).toBe('3')
+    expect((within(dialog).getByLabelText('Costo unitario*') as HTMLInputElement).value).toBe('10')
+  })
+})
+
+describe('GarPoz — compras con caducidad y búsqueda por marca', () => {
+  async function openNewPurchase() {
+    goTo('Inventario')
+    fireEvent.click(screen.getByRole('tab', { name: 'Productos' }))
+    await screen.findByText('Productos a comprar')
+    fireEvent.click(screen.getByRole('button', { name: 'Nueva compra' }))
+    return await screen.findByRole('dialog', { name: 'Nueva compra' })
+  }
+
+  it('muestra marca y nombre al buscar, guarda la caducidad y la propaga al recibir compras o borradores', async () => {
+    const soon = daysFromToday(10)
+    const later = daysFromToday(40)
+    await saveCollection('products', [
+      product({ id: 'p-papas', name: 'Papas Clásicas', barcode: '7503000000001', brand: 'Ruffles', supplier: 'Sabritas SA', category: 'Botanas', stock: 5, minStock: 2, cost: 10, salePrice: 20 }),
+      product({ id: 'p-refresco', name: 'Refresco', barcode: '7503000000002', brand: 'Coca-Cola', supplier: 'Coca-Cola FEMSA', category: 'Bebidas', stock: 3, minStock: 1, cost: 14, salePrice: 24 }),
+    ])
+    await renderApp()
+    const dialog = await openNewPurchase()
+
+    // El buscador muestra "Marca · Nombre" y el código de barras.
+    const options = Array.from(document.querySelectorAll('#purchase-products option')) as HTMLOptionElement[]
+    expect(options.map((o) => o.value).sort()).toEqual(['Coca-Cola · Refresco', 'Ruffles · Papas Clásicas'])
+    const papasOption = options.find((o) => o.value === 'Ruffles · Papas Clásicas')
+    expect(papasOption?.textContent).toContain('7503000000001')
+    expect(papasOption?.textContent).toContain('Ruffles')
+
+    // Busca por marca y por nombre; la línea confirma el producto seleccionado con marca y nombre.
+    const productInput = within(dialog).getByLabelText(/Producto \(marca, nombre o código de barras\)/)
+    fireEvent.change(productInput, { target: { value: 'Coca-Cola' } })
+    await within(dialog).findByText('Seleccionado: Coca-Cola · Refresco')
+    expect((within(dialog).getByLabelText('Costo unitario*') as HTMLInputElement).value).toBe('14')
+    fireEvent.change(productInput, { target: { value: 'Papas' } })
+    await within(dialog).findByText('Seleccionado: Ruffles · Papas Clásicas')
+    expect((within(dialog).getByLabelText('Costo unitario*') as HTMLInputElement).value).toBe('10')
+
+    fireEvent.change(within(dialog).getByLabelText('Proveedor*'), { target: { value: 'Sabritas SA' } })
+    fireEvent.change(within(dialog).getByLabelText('Cantidad*'), { target: { value: '4' } })
+    fireEvent.change(within(dialog).getByLabelText('Fecha de caducidad'), { target: { value: soon } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Recibir compra' }))
+
+    await screen.findByText(/Compra COMP-00001 recibida/)
+    await waitFor(async () => {
+      const snapshot = await loadDatabase()
+      const purchase = snapshot.purchases.find((pu) => pu.folio === 'COMP-00001')!
+      expect(purchase).toMatchObject({ supplier: 'Sabritas SA', status: 'recibida', total: 40 })
+      expect(purchase.lines[0]).toMatchObject({
+        productId: 'p-papas', productName: 'Papas Clásicas', barcode: '7503000000001',
+        quantity: 4, unitCost: 10, expiryDate: soon,
+      })
+      const papas = snapshot.products.find((p) => p.id === 'p-papas')!
+      expect(papas.stock).toBe(9)
+      expect(papas.cost).toBe(10)
+      expect(papas.purchaseDate).toBe(TODAY)
+      expect(papas.expiryDate).toBe(soon)
+    })
+    // La tabla de compras muestra la caducidad de cada línea al pasar el cursor.
+    expect(await screen.findByTitle(`4× Ruffles · Papas Clásicas · caduca ${soon}`)).toBeTruthy()
+
+    // Un borrador guarda la caducidad pero no mueve existencias hasta recibirlo.
+    const draftDialog = await openNewPurchase()
+    const draftProductInput = within(draftDialog).getByLabelText(/Producto \(marca, nombre o código de barras\)/)
+    fireEvent.change(draftProductInput, { target: { value: 'Coca-Cola' } })
+    await within(draftDialog).findByText('Seleccionado: Coca-Cola · Refresco')
+    fireEvent.change(within(draftDialog).getByLabelText('Proveedor*'), { target: { value: 'Coca-Cola FEMSA' } })
+    fireEvent.change(within(draftDialog).getByLabelText('Cantidad*'), { target: { value: '2' } })
+    fireEvent.change(within(draftDialog).getByLabelText('Fecha de caducidad'), { target: { value: later } })
+    fireEvent.click(within(draftDialog).getByRole('button', { name: 'Guardar borrador' }))
+    await screen.findByText(/Compra COMP-00002 guardada como borrador/)
+    await waitFor(async () => {
+      const snapshot = await loadDatabase()
+      const draft = snapshot.purchases.find((pu) => pu.folio === 'COMP-00002')!
+      expect(draft.status).toBe('borrador')
+      expect(draft.lines[0]).toMatchObject({ productId: 'p-refresco', quantity: 2, unitCost: 14, expiryDate: later })
+      expect(snapshot.products.find((p) => p.id === 'p-refresco')!.stock).toBe(3)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Recibir' }))
+    await screen.findByText(/Compra COMP-00002 recibida/)
+    await waitFor(async () => {
+      const snapshot = await loadDatabase()
+      expect(snapshot.purchases.find((pu) => pu.folio === 'COMP-00002')!.status).toBe('recibida')
+      const refresco = snapshot.products.find((p) => p.id === 'p-refresco')!
+      expect(refresco.stock).toBe(5)
+      expect(refresco.expiryDate).toBe(later)
+    })
+  })
+})
+
+describe('GarPoz — alertas de caducidad, stock y detalle', () => {
+  it('no muestra insignia ni número cuando no hay alertas', async () => {
+    await saveCollection('products', [product({ brand: 'Coca-Cola', stock: 10, minStock: 3 })])
+    await renderApp()
+    const alertsButton = screen.getByRole('button', { name: 'Alertas activas: 0' })
+    expect(within(alertsButton).queryByRole('status')).toBeNull()
+    expect(alertsButton.textContent).not.toMatch(/\d/)
+    fireEvent.click(alertsButton)
+    await screen.findByText('Sin alertas por ahora. Todo el inventario está en orden.')
+    expect(document.body.textContent).not.toMatch(/sobrante/i)
+  })
+
+  it('avisa 14 días antes y al llegar la caducidad, abre el detalle de cada alerta y ofrece acciones', async () => {
+    const expiredDate = daysFromToday(-1)
+    const soon14 = daysFromToday(14)
+    const soon3 = daysFromToday(3)
+    const later15 = daysFromToday(15)
+    await saveCollection('products', [
+      product({ id: 'p-yogur', name: 'Yogur', barcode: '7505000000001', brand: 'Lala', supplier: 'Lácteos SA', category: 'Lácteos', stock: 4, minStock: 1, cost: 8, salePrice: 14, expiryDate: expiredDate }),
+      product({ id: 'p-leche', name: 'Leche', barcode: '7505000000002', brand: 'Lala', supplier: 'Lácteos SA', category: 'Lácteos', stock: 6, minStock: 2, cost: 12, salePrice: 20, expiryDate: soon14 }),
+      product({ id: 'p-jugo', name: 'Jugo', barcode: '7505000000003', brand: 'Del Valle', supplier: 'Bebidas SA', category: 'Bebidas', stock: 2, minStock: 1, cost: 10, salePrice: 18, expiryDate: later15 }),
+      product({ id: 'p-pan', name: 'Pan', barcode: '7505000000004', brand: 'Bimbo', supplier: 'Panificadora SA', category: 'Panadería', stock: 0, minStock: 2, cost: 15, salePrice: 28, expiryDate: daysFromToday(-5) }),
+      product({ id: 'p-galletas', name: 'Galletas', barcode: '7505000000005', brand: 'Gamesa', supplier: 'Sabritas SA', category: 'Botanas', stock: 1, minStock: 3, cost: 9, salePrice: 17, expiryDate: soon3 }),
+      product({ id: 'p-refresco', name: 'Refresco', barcode: '7505000000006', brand: 'Coca-Cola', supplier: 'Coca-Cola FEMSA', category: 'Bebidas', stock: 10, minStock: 2, cost: 14, salePrice: 24 }),
+    ])
+    await renderApp()
+
+    // 5 alertas: Yogur caducado, Leche y Galletas por caducar, Pan agotado y Galletas con bajo stock.
+    const alertsButton = screen.getByRole('button', { name: 'Alertas activas: 5' })
+    expect(within(alertsButton).getByRole('status').textContent).toBe('5')
+    fireEvent.click(alertsButton)
+
+    const alertButtons = await screen.findAllByRole('button', { name: /^Ver alerta: / })
+    const labels = alertButtons.map((b) => b.getAttribute('aria-label') || '')
+    expect(labels).toEqual([
+      'Ver alerta: Lala · Yogur — caducó hace 1 día(s)',
+      `Ver alerta: Gamesa · Galletas — caduca en 3 día(s) (${soon3})`,
+      `Ver alerta: Lala · Leche — caduca en 14 día(s) (${soon14})`,
+      'Ver alerta: Bimbo · Pan — stock 0 (mín. 2)',
+      'Ver alerta: Gamesa · Galletas — stock 1 / mín. 3',
+    ])
+    // Sin caducidad próxima (15 días), sin existencias o con stock suficiente no generan alerta.
+    expect(labels.join('\n')).not.toMatch(/Del Valle|Coca-Cola|Sobrante/i)
+
+    // Detalle de una alerta caducada.
+    fireEvent.click(alertButtons[0])
+    let detail = await screen.findByRole('dialog', { name: 'Detalle de alerta' })
+    expect(within(detail).getByText('Caducado')).toBeTruthy()
+    expect(within(detail).getByRole('heading', { name: 'Lala · Yogur' })).toBeTruthy()
+    expect(within(detail).getByText(new RegExp(`La fecha de caducidad \\(${expiredDate}\\) ya llegó y aún hay 4 pieza en existencia`))).toBeTruthy()
+    expect(within(detail).getByText(new RegExp(`${expiredDate} · caducó hace 1 día\\(s\\)`))).toBeTruthy()
+    expect(within(detail).getByText(/Revisa si el producto se caducó o si no se ha vendido/)).toBeTruthy()
+    expect(within(detail).getByRole('button', { name: 'Ver en Inventario' })).toBeTruthy()
+    expect(within(detail).getByRole('button', { name: 'Usar en combo de salida' })).toBeTruthy()
+    expect(within(detail).queryByRole('button', { name: 'Registrar compra' })).toBeNull()
+
+    // "Usar en combo de salida" abre el formulario de combo con el producto seleccionado.
+    fireEvent.click(within(detail).getByRole('button', { name: 'Usar en combo de salida' }))
+    await screen.findByText(/Lala · Yogur se agregó al combo de salida/)
+    const comboDialog = await screen.findByRole('dialog', { name: 'Nuevo combo' })
+    expect((within(comboDialog).getByRole('checkbox', { name: /Lala · Yogur/ }) as HTMLInputElement).checked).toBe(true)
+    expect((within(comboDialog).getByRole('checkbox', { name: /Lala · Leche/ }) as HTMLInputElement).checked).toBe(false)
+    fireEvent.click(within(comboDialog).getByRole('button', { name: 'Cancelar' }))
+
+    // Una alerta de stock agotado permite registrar la compra con el producto precargado.
+    fireEvent.click(screen.getByRole('button', { name: 'Alertas activas: 5' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Ver alerta: Bimbo · Pan — stock 0 (mín. 2)' }))
+    detail = await screen.findByRole('dialog', { name: 'Detalle de alerta' })
+    expect(within(detail).getByText('Agotado')).toBeTruthy()
+    expect(within(detail).getByRole('heading', { name: 'Bimbo · Pan' })).toBeTruthy()
+    expect(within(detail).getByText(/Sin existencias\. Stock mínimo: 2 pieza\./)).toBeTruthy()
+    expect(within(detail).queryByRole('button', { name: 'Usar en combo de salida' })).toBeNull()
+    fireEvent.click(within(detail).getByRole('button', { name: 'Registrar compra' }))
+    const purchaseDialog = await screen.findByRole('dialog', { name: 'Nueva compra' })
+    expect(within(purchaseDialog).getByText('Seleccionado: Bimbo · Pan')).toBeTruthy()
+    expect((within(purchaseDialog).getByLabelText('Proveedor*') as HTMLInputElement).value).toBe('Panificadora SA')
+    expect((within(purchaseDialog).getByLabelText('Cantidad*') as HTMLInputElement).value).toBe('2')
+    expect((within(purchaseDialog).getByLabelText('Costo unitario*') as HTMLInputElement).value).toBe('15')
+    fireEvent.click(within(purchaseDialog).getByRole('button', { name: 'Cancelar' }))
+
+    // Una alerta de bajo stock lleva a Inventario con el producto filtrado y muestra sus detalles.
+    fireEvent.click(screen.getByRole('button', { name: 'Alertas activas: 5' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Ver alerta: Gamesa · Galletas — stock 1 / mín. 3' }))
+    detail = await screen.findByRole('dialog', { name: 'Detalle de alerta' })
+    expect(within(detail).getByText('Bajo stock')).toBeTruthy()
+    expect(within(detail).getByRole('heading', { name: 'Gamesa · Galletas' })).toBeTruthy()
+    expect(within(detail).getByText(/Quedan 1 pieza y el stock mínimo es 3\./)).toBeTruthy()
+    expect(within(detail).getByRole('button', { name: 'Registrar compra' })).toBeTruthy()
+    fireEvent.click(within(detail).getByRole('button', { name: 'Ver en Inventario' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Detalle de alerta' })).toBeNull())
+    expect((screen.getByLabelText('Buscar producto (SICAR / nombre)') as HTMLInputElement).value).toBe('Gamesa · Galletas')
+    const inventoryTable = screen.getByRole('table')
+    expect(within(inventoryTable).getByText('Gamesa · Galletas')).toBeTruthy()
+    expect(within(inventoryTable).queryByText('Lala · Yogur')).toBeNull()
+  })
+})
+
+describe('GarPoz — marca y nombre en el punto de venta', () => {
+  it('muestra "Marca · Nombre" en el carrito y encuentra el producto al buscar por marca', async () => {
+    await saveCollection('products', [product({ brand: 'Coca-Cola', name: 'Refresco 600 ml' })])
+    await saveLocalPrinterDeviceName('POS-58')
+    const desktop = installDesktop()
+    await renderApp()
+    goTo('Registro')
+    const scan = await screen.findByLabelText(/Escanear código/)
+    fireEvent.change(scan, { target: { value: 'Coca-Cola' } })
+    fireEvent.keyDown(scan, { key: 'Enter' })
+    expect(await screen.findByText('Coca-Cola · Refresco 600 ml')).toBeTruthy()
+
+    enterCash('20')
+    fireEvent.click(screen.getByRole('button', { name: /Cobrar e imprimir ticket/ }))
+    await screen.findByText(/Venta V-00001 registrada por \$20\.00/)
+    await waitFor(() => expect(desktop.printTicket).toHaveBeenCalledTimes(1))
+    const request = vi.mocked(desktop.printTicket).mock.calls[0][0]
+    expect(request.html).toContain('Refresco 600 ml')
+    await waitFor(async () => {
+      const snapshot = await loadDatabase()
+      expect(snapshot.sales).toHaveLength(1)
+      expect(snapshot.products[0].stock).toBe(9)
+    })
   })
 })

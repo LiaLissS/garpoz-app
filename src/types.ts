@@ -32,6 +32,10 @@ export interface Product {
   active: boolean
   purchaseDate?: string
   expiryDate?: string
+  /** Prioridad de compra (1 = urgente, 5 = mínima). Ausente = sin prioridad. */
+  priority?: number
+  /** Fecha ISO en que se registró el producto (para ordenar la lista de compras). */
+  createdAt?: string
 }
 
 export interface SaleLine {
@@ -85,6 +89,8 @@ export interface PurchaseLine {
   barcode: string
   quantity: number
   unitCost: number
+  /** Fecha de caducidad del lote comprado (YYYY-MM-DD). */
+  expiryDate?: string
 }
 
 export interface Purchase {
@@ -115,11 +121,18 @@ export interface CashCut {
   status: 'cerrado'
 }
 
+export type AlertLevel = 'Agotado' | 'Bajo stock' | 'Caducado' | 'Por caducar' | 'Cancelación'
+
 export interface AlertItem {
   id: string
-  level: 'Agotado' | 'Bajo stock' | 'Sobrante' | 'Cancelación'
+  level: AlertLevel
   text: string
   productId?: string
+  detail?: string
+  /** Fecha de caducidad relacionada con la alerta (YYYY-MM-DD). */
+  date?: string
+  /** Días restantes antes de caducar (0 = caduca hoy, negativo = vencido). */
+  daysLeft?: number
 }
 
 export interface ActivityItem {

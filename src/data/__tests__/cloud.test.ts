@@ -161,6 +161,7 @@ describe('carga útil de la nube', () => {
     expect(empty.meta).toEqual({ printer: null, ticketTemplates: [] })
     expect(payloadHasUserData(payload({ categories: ['Bebidas'] }))).toBe(true)
     expect(payloadHasUserData(payload({ persons: [{ id: 'per-1', name: 'Ana' }] }))).toBe(true)
+    expect(payloadHasUserData(payload({ brands: ['Bimbo'] }))).toBe(true)
   })
 
   it('parseCloudPayload acepta null, objetos y texto JSON', () => {
@@ -276,6 +277,25 @@ describe('mergeCloudPayloads', () => {
     expect(merged.data.categories).toEqual(['Dulces', 'Limpieza'])
   })
 
+  it('une marcas repetidas entre dispositivos y deja los productos con la grafía canónica', () => {
+    const base = payload({})
+    const local = payload({ brands: ['Ruffles', 'Bimbo'], products: [product({ id: 'p-1', brand: 'Ruffles' })] })
+    const remote = payload({ brands: ['ruffles', 'Gamesa'], products: [product({ id: 'p-2', brand: 'ruffles' })] })
+    const merged = mergeCloudPayloads(base, local, remote)
+    expect(merged.data.brands).toHaveLength(3)
+    expect(merged.data.brands.map((b) => b.toLowerCase())).toEqual(['bimbo', 'gamesa', 'ruffles'])
+    const canonicalRuffles = merged.data.brands.find((b) => b.toLowerCase() === 'ruffles')
+    expect(merged.data.products.find((p) => p.id === 'p-1')?.brand).toBe(canonicalRuffles)
+    expect(merged.data.products.find((p) => p.id === 'p-2')?.brand).toBe(canonicalRuffles)
+
+    const deduped = dedupeCloudPayload(payload({
+      brands: ['Ruffles', 'RUFFLES', 'Bimbo'],
+      products: [product({ id: 'p-1', brand: 'ruffles' }), product({ id: 'p-2', brand: 'Bimbo' })],
+    }))
+    expect(deduped.data.brands).toEqual(['Bimbo', 'Ruffles'])
+    expect(deduped.data.products.map((p) => p.brand)).toEqual(['Ruffles', 'Bimbo'])
+  })
+
   it('fusiona plantillas de ticket e impresora sin dejar que un valor viejo pise al nuevo', () => {
     const t1 = { id: 't1', name: 'Clásica', html: '<html>1</html>' }
     const t2 = { id: 't2', name: 'Navidad', html: '<html>2</html>' }
@@ -304,6 +324,14 @@ describe('payloadsEqual', () => {
     const a = payload({}, { printer: DEFAULT_PRINTER })
     const b = payload({}, { printer: { ...DEFAULT_PRINTER, width: '80' } })
     expect(payloadsEqual(a, b)).toBe(false)
+  })
+
+  it('compara el catálogo de marcas sin importar el orden y detecta cambios reales', () => {
+    const a = payload({ brands: ['Ruffles', 'Bimbo'] })
+    const b = payload({ brands: ['Bimbo', 'Ruffles'] })
+    expect(payloadsEqual(a, b)).toBe(true)
+    expect(payloadsEqual(a, payload({ brands: ['Ruffles', 'Gamesa'] }))).toBe(false)
+    expect(payloadsEqual(a, payload({ brands: ['Ruffles'] }))).toBe(false)
   })
 })
 

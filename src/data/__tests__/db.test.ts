@@ -143,7 +143,7 @@ describe('base de datos de producción', () => {
   it('respaldo interno en navegador se guarda y se lee aunque haya datos corruptos', async () => {
     expect(await loadInternalAutoBackup()).toEqual({ savedAt: null, backup: null })
     const backup = buildBackup(
-      { products: [product()], sales: [sale()], purchases: [purchase()], cuts: [cut()], activity: [], persons: [person('per-1', 'Ana')], combos: [], suppliers: [], categories: ['Bebidas'] },
+      { products: [product()], sales: [sale()], purchases: [purchase()], cuts: [cut()], activity: [], persons: [person('per-1', 'Ana')], combos: [], suppliers: [], categories: ['Bebidas'], brands: [] },
       { printer: DEFAULT_PRINTER, ticketTemplates: [] },
     )
     const savedAt = await saveInternalAutoBackup(backup)
@@ -168,7 +168,7 @@ describe('base de datos de producción', () => {
     await saveLocalPrinterDeviceName('POS-58')
 
     const backup = parseBackup(buildBackup(
-      { products: [product()], sales: [sale()], purchases: [purchase()], cuts: [cut()], activity: [], persons: [person('per-1', 'Ana')], combos: [], suppliers: [], categories: ['Bebidas', 'Botanas'] },
+      { products: [product()], sales: [sale()], purchases: [purchase()], cuts: [cut()], activity: [], persons: [person('per-1', 'Ana')], combos: [], suppliers: [], categories: ['Bebidas', 'Botanas'], brands: [] },
       { printer: { ...DEFAULT_PRINTER, copies: 2 } as PrinterSettings, ticketTemplates: [{ id: 't1', name: 'Plantilla', html: '<html>{{folio}}</html>' }] },
     ))
     await restoreDatabase(backup)
@@ -181,6 +181,148 @@ describe('base de datos de producción', () => {
     expect(snapshot.meta.printer?.copies).toBe(2)
     expect(snapshot.meta.ticketTemplates[0].id).toBe('t1')
     expect(await loadLocalPrinterDeviceName()).toBe('POS-58')
+  })
+})
+
+describe('marcas, prioridad y caducidad en la base de datos', () => {
+  it('une marcas repetidas al cargar y las guarda como catálogo único', async () => {
+    await saveCollection('products', [
+      product({ id: 'p-1', name: 'Papas', brand: ' ruffles ' }),
+      product({ id: 'p-2', name: 'Chips', brand: 'Ruffles' }),
+    ])
+    await saveCollection('brands', ['Ruffles', 'ruffles', 'Bimbo'])
+    const snapshot = await loadDatabase()
+    expect(snapshot.brands).toEqual(['Bimbo', 'Ruffles'])
+    expect(snapshot.products.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles'])
+
+    // La unificación quedó guardada en IndexedDB (no solo normalizada en memoria).
+    await closeDatabase()
+    const raw = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME)
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error)
+    })
+    const readStore = <T,>(name: string) => new Promise<T[]>((resolve, reject) => {
+      const req = raw.transaction(name, 'readonly').objectStore(name).getAll()
+      req.onsuccess = () => resolve(req.result as T[])
+      req.onerror = () => reject(req.error)
+    })
+    const rawBrands = await readStore<{ name: string }>('brands')
+    const rawProducts = await readStore<Product>('products')
+    raw.close()
+    expect(rawBrands.map((b) => b.name)).toEqual(['Bimbo', 'Ruffles'])
+    expect(rawProducts.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles'])
+  })
+
+  it('migra una base v1 a v2 uniendo marcas repetidas y lo persiste en IndexedDB', async () => {
+    await closeDatabase()
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, 1)
+      req.onupgradeneeded = () => {
+        const db = req.result
+        db.createObjectStore('products', { keyPath: 'id' })
+        db.createObjectStore('sales', { keyPath: 'id' })
+        db.createObjectStore('purchases', { keyPath: 'id' })
+        db.createObjectStore('cuts', { keyPath: 'id' })
+        db.createObjectStore('activity', { keyPath: 'id' })
+        db.createObjectStore('persons', { keyPath: 'id' })
+        db.createObjectStore('combos', { keyPath: 'id' })
+        db.createObjectStore('suppliers', { keyPath: 'id' })
+        db.createObjectStore('categories', { keyPath: 'name' })
+        db.createObjectStore('meta', { keyPath: 'key' })
+      }
+      req.onerror = () => reject(req.error)
+      req.onsuccess = () => {
+        const db = req.result
+        const tx = db.transaction(['products', 'meta'], 'readwrite')
+        tx.objectStore('products').put(product({ id: 'p-1', name: 'Papas', brand: 'Ruffles' }))
+        tx.objectStore('products').put(product({ id: 'p-2', name: 'Chips', brand: 'ruffles' }))
+        tx.objectStore('products').put(product({ id: 'p-3', name: 'Galletas', brand: 'Gamesa' }))
+        tx.objectStore('meta').put({ key: 'initializedAt', value: '2026-01-01T00:00:00.000Z' })
+        tx.oncomplete = () => { db.close(); resolve() }
+        tx.onerror = () => { db.close(); reject(tx.error) }
+        tx.onabort = () => { db.close(); reject(tx.error) }
+      }
+    })
+
+    const snapshot = await loadDatabase()
+    expect(snapshot.brands).toEqual(['Gamesa', 'Ruffles'])
+    expect(snapshot.products.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles', 'Gamesa'])
+
+    // La migración quedó persistida, no solo normalizada en memoria.
+    await closeDatabase()
+    const raw = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME)
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => reject(req.error)
+    })
+    const readStore = <T,>(name: string) => new Promise<T[]>((resolve, reject) => {
+      const req = raw.transaction(name, 'readonly').objectStore(name).getAll()
+      req.onsuccess = () => resolve(req.result as T[])
+      req.onerror = () => reject(req.error)
+    })
+    const rawBrands = await readStore<{ name: string }>('brands')
+    const rawProducts = await readStore<Product>('products')
+    raw.close()
+    expect(rawBrands.map((b) => b.name)).toEqual(['Gamesa', 'Ruffles'])
+    expect(rawProducts.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles', 'Gamesa'])
+  })
+
+  it('respaldo y restauración conservan marcas, prioridad, creación y caducidad', async () => {
+    const data = {
+      products: [
+        product({ id: 'p-1', name: 'Papas', brand: 'Ruffles', priority: 2, createdAt: '2026-12-01T10:00:00.000Z' }),
+        product({ id: 'p-2', name: 'Chips', brand: 'ruffles' }),
+      ],
+      sales: [sale()],
+      purchases: [purchase({ lines: [{ productId: 'p-test-1', productName: 'Papas', barcode: '1', quantity: 3, unitCost: 10, expiryDate: '2027-01-15' }] })],
+      cuts: [cut()],
+      activity: [],
+      persons: [person('per-1', 'Ana')],
+      combos: [],
+      suppliers: [],
+      categories: ['Botanas'],
+      brands: ['Ruffles', 'ruffles', 'Bimbo'],
+    }
+    const backup = parseBackup(buildBackup(data, { printer: DEFAULT_PRINTER, ticketTemplates: [] }))
+    expect(backup.data.brands).toEqual(['Bimbo', 'Ruffles'])
+    expect(backup.data.products.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles'])
+    expect(backup.data.products[0]).toMatchObject({ priority: 2, createdAt: '2026-12-01T10:00:00.000Z' })
+    expect(backup.data.purchases[0].lines[0].expiryDate).toBe('2027-01-15')
+
+    await restoreDatabase(backup)
+    const snapshot = await loadDatabase()
+    expect(snapshot.brands).toEqual(['Bimbo', 'Ruffles'])
+    expect(snapshot.products.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles'])
+    expect(snapshot.purchases[0].lines[0].expiryDate).toBe('2027-01-15')
+  })
+
+  it('acepta respaldos anteriores sin catálogo de marcas y deriva las marcas de los productos', async () => {
+    const backup = buildBackup(
+      {
+        products: [product({ id: 'p-1', brand: 'Ruffles' }), product({ id: 'p-2', brand: 'ruffles' }), product({ id: 'p-3', brand: 'Gamesa' })],
+        sales: [], purchases: [], cuts: [], activity: [], persons: [], combos: [], suppliers: [], categories: [], brands: [],
+      },
+      { printer: DEFAULT_PRINTER, ticketTemplates: [] },
+    )
+    const legacy = JSON.parse(JSON.stringify(backup)) as { schemaVersion: number; data: Record<string, unknown> }
+    legacy.schemaVersion = 1
+    delete legacy.data.brands
+
+    const parsed = parseBackup(legacy)
+    expect(parsed.data.brands).toEqual(['Gamesa', 'Ruffles'])
+    expect(parsed.data.products.map((p) => p.brand)).toEqual(['Ruffles', 'Ruffles', 'Gamesa'])
+  })
+
+  it('rechaza una fecha de caducidad inválida en la compra de un respaldo', () => {
+    const backup = buildBackup(
+      {
+        products: [product()], sales: [], cuts: [], activity: [], persons: [], combos: [], suppliers: [], categories: [], brands: [],
+        purchases: [purchase({ lines: [{ productId: 'p-test-1', productName: 'Coca-Cola 600 ml', barcode: '1', quantity: 1, unitCost: 10, expiryDate: '2026-02-30' }] })],
+      },
+      { printer: DEFAULT_PRINTER, ticketTemplates: [] },
+    )
+    expect(() => parseBackup(backup)).toThrow(/purchases/)
   })
 })
 
@@ -313,7 +455,7 @@ describe('estado de conexión en IndexedDB', () => {
 
   it('guarda y recupera la base y revisión de la nube', async () => {
     const payload = buildBackup(
-      { products: [product()], sales: [sale()], purchases: [], cuts: [], activity: [], persons: [], combos: [], suppliers: [], categories: ['Bebidas'] },
+      { products: [product()], sales: [sale()], purchases: [], cuts: [], activity: [], persons: [], combos: [], suppliers: [], categories: ['Bebidas'], brands: [] },
       { printer: DEFAULT_PRINTER, ticketTemplates: [] },
     )
     await saveCloudBase({ schemaVersion: 1, data: payload.data, meta: payload.meta }, 7)

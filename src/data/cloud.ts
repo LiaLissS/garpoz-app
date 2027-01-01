@@ -1,6 +1,7 @@
 import type { PrinterSettings, TicketTemplate } from '../types'
 import { BACKUP_FORMAT, getMetaValue, openDatabase, parseBackup, saveMetaValue, SCHEMA_VERSION, type CollectionMap } from './db'
 import { DEFAULT_CLOUD_CONFIG } from './cloudDefaults'
+import { normalizeBrandCatalog } from '../lib/brands'
 
 /**
  * Sincronización multidispositivo de GarPoz usando Supabase (PostgreSQL + PostgREST).
@@ -163,6 +164,7 @@ export function emptyCloudPayload(): CloudPayload {
       combos: [],
       suppliers: [],
       categories: [],
+      brands: [],
     },
     meta: { printer: null, ticketTemplates: [] },
   }
@@ -628,11 +630,23 @@ export function dedupeCloudPayload(payload: CloudPayload): CloudPayload {
   const sales = dedupeFolios(payload.data.sales, 'V')
   const purchases = dedupeFolios(payload.data.purchases, 'COMP')
   const cuts = dedupeFolios(payload.data.cuts, 'CORTE')
-  if (sales === payload.data.sales && purchases === payload.data.purchases && cuts === payload.data.cuts) return payload
+  // Une marcas repetidas entre dispositivos (sin distinguir mayúsculas) en una sola.
+  const normalizedBrands = normalizeBrandCatalog(payload.data.products, payload.data.brands || [])
+  const products = normalizedBrands.products
+  const brands = normalizedBrands.brands
+  if (
+    sales === payload.data.sales && purchases === payload.data.purchases && cuts === payload.data.cuts &&
+    brandsEqual(products, payload.data.products) && brandsEqual(brands, payload.data.brands || [])
+  ) return payload
   return {
     ...payload,
-    data: { ...payload.data, sales, purchases, cuts },
+    data: { ...payload.data, products, sales, purchases, cuts, brands },
   }
+}
+
+/** Igualdad por referencia elemento a elemento para detectar si la normalización cambió algo. */
+function brandsEqual<T>(a: T[], b: T[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index])
 }
 
 export function mergeCloudPayloads(base: CloudPayload, local: CloudPayload, remote: CloudPayload): CloudPayload {
@@ -648,6 +662,7 @@ export function mergeCloudPayloads(base: CloudPayload, local: CloudPayload, remo
       combos: mergeIdCollection(base.data.combos, local.data.combos, remote.data.combos),
       suppliers: mergeIdCollection(base.data.suppliers, local.data.suppliers, remote.data.suppliers),
       categories: mergeCategories(base.data.categories, local.data.categories, remote.data.categories),
+      brands: mergeCategories(base.data.brands || [], local.data.brands || [], remote.data.brands || []),
     },
     meta: {
       printer: mergePrinter(base.meta.printer, local.meta.printer, remote.meta.printer),
@@ -671,7 +686,10 @@ export function payloadsEqual(a: CloudPayload, b: CloudPayload): boolean {
     const right = idCollectionMap(b.data[key] as unknown as { id: string }[])
     if (!deepEqual(left, right)) return false
   }
-  return deepEqual([...a.data.categories].sort(), [...b.data.categories].sort())
+  return (
+    deepEqual([...a.data.categories].sort(), [...b.data.categories].sort()) &&
+    deepEqual([...(a.data.brands || [])].sort(), [...(b.data.brands || [])].sort())
+  )
 }
 
 /** ¿Este dispositivo tiene datos propios (no solo la configuración por defecto)? */
@@ -680,7 +698,7 @@ export function payloadHasUserData(payload: CloudPayload): boolean {
   return (
     d.products.length > 0 || d.sales.length > 0 || d.purchases.length > 0 || d.cuts.length > 0 ||
     d.activity.length > 0 || d.persons.length > 0 || d.combos.length > 0 || d.suppliers.length > 0 ||
-    d.categories.length > 0
+    d.categories.length > 0 || (d.brands || []).length > 0
   )
 }
 

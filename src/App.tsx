@@ -20,7 +20,8 @@ import {
 import { buildSaleTicketHtml, buildSampleTicketHtml, injectPrintBaseStyle, printOutcomeMessage, printTicketHtml, toEmbeddedDataUrl, type PrintOutcome } from './lib/printService'
 import { buildReportHtml, type ReportPrintData } from './lib/report'
 import { PRODUCT_UNITS, normalizeProductUnit } from './lib/units'
-import type { ActivityItem, CashCut, Combo, Person, PrinterSettings, Product, Purchase, Sale, SaleLine, Supplier, TicketTemplate } from './types'
+import { brandKey, isValidDateOnly, productTitle } from './lib/brands'
+import type { ActivityItem, AlertItem, AlertLevel, CashCut, Combo, Person, PrinterSettings, Product, Purchase, Sale, SaleLine, Supplier, TicketTemplate } from './types'
 
 type NavKey = 'dashboard' | 'pos' | 'ventas' | 'productos' | 'compras' | 'proveedores' | 'combos' | 'por_pagar' | 'reportes' | 'caja' | 'configuracion'
 type FilterKey = 'hoy' | 'ayer' | '7dias' | 'mes' | 'rango'
@@ -36,6 +37,22 @@ const LOGO_PATH = `${import.meta.env.BASE_URL}garpoz-logo.png`
 const mxn = (n: number) => n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN' })
 const iso = isoDate
 const addDays = (date: string, days: number) => { const d = new Date(date + 'T00:00:00'); d.setDate(d.getDate() + days); return iso(d) }
+/** Días que faltan de `from` a `to` (ambas fechas YYYY-MM-DD). */
+const daysUntil = (to: string, from: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000)
+const EXPIRY_ALERT_DAYS = 14
+const PRIORITY_LABELS: Record<number, string> = { 1: 'Urgente', 2: 'Alta', 3: 'Media', 4: 'Baja', 5: 'Mínima' }
+const priorityLabel = (priority?: number) => (priority && PRIORITY_LABELS[priority] ? `${priority} · ${PRIORITY_LABELS[priority]}` : 'Sin prioridad')
+const alertLevelPill = (level: AlertLevel) => (
+  level === 'Agotado' || level === 'Caducado'
+    ? 'bg-error-container text-on-error-container'
+    : level === 'Bajo stock' || level === 'Por caducar'
+      ? 'bg-warning-container text-on-warning-container'
+      : 'bg-info-container text-on-info-container'
+)
+const purchaseLineTitle = (line: Purchase['lines'][number], products: Product[]) => {
+  const p = products.find((x) => x.id === line.productId || x.barcode === line.barcode)
+  return p ? productTitle(p) : line.productName
+}
 const sameMonth = (a: string, b: string) => a.slice(0, 7) === b.slice(0, 7)
 const dayNames = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom']
 const VISIT_DAYS = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo']
@@ -191,8 +208,9 @@ function recommendComboProducts(salesList: Sale[], productList: Product[]): Prod
   return pick.slice(0, 3)
 }
 const emptyComboForm = { id: null as string | null, name: '', description: '', season: 'General', status: 'activo' as 'activo' | 'inactivo', price: '', productIds: [] as string[] }
-const emptyProductForm = () => ({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', stock: '', minStock: '', unit: 'pieza', purchaseDate: '', expiryDate: '' })
+const emptyProductForm = () => ({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', stock: '', minStock: '', unit: 'pieza', priority: '', purchaseDate: '', expiryDate: '' })
 const emptyPurchaseNewProduct = () => ({ name: '', barcode: '', category: '', brand: '', supplier: '', salePrice: '', cost: '', minStock: '', unit: 'pieza' })
+type PurchaseFormLine = { productId: string; lookup: string; quantity: number; unitCost: number; expiryDate: string }
 
 export default function App() {
   // Fecha local reactiva: si la app queda abierta pasada la medianoche, las ventas y cortes usan el día nuevo.
@@ -205,6 +223,7 @@ export default function App() {
   const [cuts, setCuts] = useState<CashCut[]>([])
   const [activity, setActivity] = useState<ActivityItem[]>([])
   const [categories, setCategories] = useState<string[]>([])
+  const [brands, setBrands] = useState<string[]>([])
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [persons, setPersons] = useState<Person[]>([])
   const [hydrated, setHydrated] = useState(false)
@@ -226,6 +245,7 @@ export default function App() {
   const [confirmCloudDisconnect, setConfirmCloudDisconnect] = useState(false)
   const [pendingCloudJoin, setPendingCloudJoin] = useState<PendingCloudJoin | null>(null)
   const [alertsOpen, setAlertsOpen] = useState(false)
+  const [selectedAlert, setSelectedAlert] = useState<AlertItem | null>(null)
   const [filter, setFilter] = useState<FilterKey>('hoy')
   const [rangeStart, setRangeStart] = useState(addDays(TODAY, -9))
   const [rangeEnd, setRangeEnd] = useState(TODAY)
@@ -233,6 +253,9 @@ export default function App() {
   const [newCategory, setNewCategory] = useState('')
   const [editingCategory, setEditingCategory] = useState<string | null>(null)
   const [editCategoryValue, setEditCategoryValue] = useState('')
+  const [newBrand, setNewBrand] = useState('')
+  const [editingBrand, setEditingBrand] = useState<string | null>(null)
+  const [editBrandValue, setEditBrandValue] = useState('')
   const [newSupplier, setNewSupplier] = useState({ name: '', visitDays: '' })
   const [showSupplierForm, setShowSupplierForm] = useState(false)
   const [editingSupplierId, setEditingSupplierId] = useState<string | null>(null)
@@ -309,7 +332,7 @@ export default function App() {
   const [quickCost, setQuickCost] = useState('')
   const [purchaseToDeleteId, setPurchaseToDeleteId] = useState<string | null>(null)
   const [cutToDeleteId, setCutToDeleteId] = useState<string | null>(null)
-  const [purchaseForm, setPurchaseForm] = useState({ supplier: '', date: TODAY, status: 'recibida' as 'recibida' | 'borrador', lines: [{ productId: '', lookup: '', quantity: 1, unitCost: 0 }] as { productId: string; lookup: string; quantity: number; unitCost: number }[] })
+  const [purchaseForm, setPurchaseForm] = useState({ supplier: '', date: TODAY, status: 'recibida' as 'recibida' | 'borrador', lines: [{ productId: '', lookup: '', quantity: 1, unitCost: 0, expiryDate: '' }] as PurchaseFormLine[] })
   const [showPurchaseForm, setShowPurchaseForm] = useState(false)
   const [purchaseNewProductOpen, setPurchaseNewProductOpen] = useState(false)
   const [purchaseNewProduct, setPurchaseNewProduct] = useState(emptyPurchaseNewProduct)
@@ -329,6 +352,11 @@ export default function App() {
   const [invQuery, setInvQuery] = useState('')
   const [invCategory, setInvCategory] = useState('todas')
   const [invStatus, setInvStatus] = useState<'todos' | 'activos' | 'bajo' | 'agotado' | 'inactivos'>('todos')
+  // Planificación de compras: lista de productos a comprar.
+  const [planShowAll, setPlanShowAll] = useState(false)
+  const [planGroupBySupplier, setPlanGroupBySupplier] = useState(true)
+  const [planSort, setPlanSort] = useState<'prioridad' | 'nombre' | 'creacion'>('prioridad')
+  const [planSupplier, setPlanSupplier] = useState('todos')
   const [showProductForm, setShowProductForm] = useState(false)
   const [adjustProductId, setAdjustProductId] = useState<string | null>(null)
   const [adjustMode, setAdjustMode] = useState<'ajuste' | 'entrada'>('ajuste')
@@ -357,29 +385,37 @@ export default function App() {
 
   // Referencias para la sincronización multidispositivo (siempre leen el estado más reciente).
   const hydratedRef = useRef(false)
-  const stateRef = useRef({ products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates })
+  const stateRef = useRef({ products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates })
   const cloudRef = useRef<{ config: CloudConfig | null; base: CloudPayload | null; revision: number }>({ config: null, base: null, revision: 0 })
   const syncRunningRef = useRef(false)
   const syncAgainRef = useRef(false)
   const syncWaitersRef = useRef<((ok: boolean) => void)[]>([])
   const cloudActionLockRef = useRef(false)
   hydratedRef.current = hydrated
-  stateRef.current = { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates }
+  stateRef.current = { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates }
   printerRef.current = printer
   printerDraftRef.current = printerDraft
 
-  // Marcas conocidas: se forman con las marcas de los productos registrados y crecen solas.
+  // Catálogo de marcas: incluye las guardadas en Configuración y las de los productos.
+  // Se comparan sin distinguir mayúsculas/minúsculas y nunca se repite una marca.
   const brandOptions = useMemo(() => {
     const unique = new Map<string, string>()
+    for (const name of brands) {
+      const brand = name.trim()
+      if (brand) {
+        const key = brandKey(brand)
+        if (!unique.has(key)) unique.set(key, brand)
+      }
+    }
     for (const p of products) {
       const brand = (p.brand || '').trim()
       if (brand) {
-        const key = brand.toLowerCase()
+        const key = brandKey(brand)
         if (!unique.has(key)) unique.set(key, brand)
       }
     }
     return [...unique.values()].sort((a, b) => a.localeCompare(b, 'es'))
-  }, [products])
+  }, [brands, products])
 
   function findProductByBarcode(raw: string, excludeId?: string | null): Product | null {
     const code = raw.trim().toLowerCase()
@@ -589,6 +625,7 @@ export default function App() {
         combos: s.combos,
         suppliers: s.suppliers,
         categories: s.categories,
+        brands: s.brands,
       },
       { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates },
     )
@@ -869,8 +906,8 @@ export default function App() {
   function addByScan(value: string) {
     const q = value.trim().toLowerCase()
     if (!q) return
-    const product = products.find((p) => p.active && (p.barcode.toLowerCase() === q || p.name.toLowerCase() === q))
-      || products.find((p) => p.active && (p.name.toLowerCase().includes(q) || p.barcode.includes(q)))
+    const product = products.find((p) => p.active && (p.barcode.toLowerCase() === q || p.name.toLowerCase() === q || productTitle(p).toLowerCase() === q))
+      || products.find((p) => p.active && (p.name.toLowerCase().includes(q) || productTitle(p).toLowerCase().includes(q) || p.barcode.includes(q)))
     if (!product) { notify('error', `Producto no encontrado: ${value}`); return }
     addProductToCart(product)
     setScan('')
@@ -961,7 +998,12 @@ export default function App() {
     }))
     const sale: Sale = { id: saleId, folio, date, time: now, cashier: 'Admin', items: cartItems, total: round2(cartTotal), paymentMethod, payments, status: 'activa', customerId, customerName, paid: paymentMethod === 'por_pagar' ? false : true, paidAmount: paymentMethod === 'por_pagar' ? 0 : round2(cartTotal), lines: saleLines }
     const nextSales = [sale, ...sales]
-    const nextProducts = products.map((p) => demand[p.id] ? { ...p, stock: Math.max(0, p.stock - demand[p.id]) } : p)
+    const nextProducts = products.map((p) => {
+      if (!demand[p.id]) return p
+      const nextStock = Math.max(0, p.stock - demand[p.id])
+      // Sin existencias no hay lote que caduque: se limpia la fecha para no arrastrar avisos viejos.
+      return nextStock === 0 ? { ...p, stock: 0, expiryDate: undefined } : { ...p, stock: nextStock }
+    })
     const methodLabel = paymentMethod === 'mixto' ? 'Mixto' : paymentMethod === 'por_pagar' ? `Por pagar (${customerName})` : paymentMethod.charAt(0).toUpperCase() + paymentMethod.slice(1)
     const activityItem: ActivityItem = { id: activityId, date, time: now, type: 'registro', detail: 'Registro: nueva venta', ref: folio, amount: round2(cartTotal), text: `Venta ${folio} (${methodLabel}) — ${mxn(cartTotal)}` }
     const nextActivity = [activityItem, ...activity]
@@ -1081,6 +1123,28 @@ export default function App() {
     return name
   }
 
+  /** Marca opcional: reutiliza la grafía existente y registra la marca nueva en el catálogo. */
+  function resolveBrand(rawName: string): string | undefined {
+    const name = rawName.trim()
+    if (!name) return undefined
+    const key = brandKey(name)
+    const existing = brandOptions.find((b) => brandKey(b) === key)
+    if (existing) return existing
+    setBrands((prev) => prev.some((b) => brandKey(b) === key) ? prev : [...prev, name].sort((a, b) => a.localeCompare(b, 'es')))
+    return name
+  }
+
+  function parseProductPriority(raw: string): number | undefined | null {
+    const value = raw.trim()
+    if (!value) return undefined
+    const num = Number(value)
+    if (!Number.isInteger(num) || num < 1 || num > 5) {
+      notify('warning', 'La prioridad de compra debe ser un número entero del 1 (urgente) al 5 (mínima).')
+      return null
+    }
+    return num
+  }
+
   function openNewProduct() {
     setEditingProductId(null)
     setProductForm(emptyProductForm())
@@ -1100,6 +1164,7 @@ export default function App() {
       stock: String(product.stock),
       minStock: String(product.minStock),
       unit: normalizeProductUnit(product.unit),
+      priority: product.priority ? String(product.priority) : '',
       purchaseDate: product.purchaseDate || '',
       expiryDate: product.expiryDate || '',
     })
@@ -1146,11 +1211,14 @@ export default function App() {
     if (!category) return false
     const supplier = resolveSupplier(productForm.supplier)
     if (!supplier) return false
+    const priority = parseProductPriority(productForm.priority)
+    if (priority === null) return false
+    const brand = resolveBrand(productForm.brand)
     const id = makeId('p')
-    const newProduct: Product = { id, name, barcode, category, brand: productForm.brand.trim() || undefined, supplier, salePrice: round2(salePrice), cost: round2(cost), stock, minStock, unit: normalizeProductUnit(productForm.unit), active: true, purchaseDate: productForm.purchaseDate || undefined, expiryDate: productForm.expiryDate || undefined }
+    const newProduct: Product = { id, name, barcode, category, brand, supplier, salePrice: round2(salePrice), cost: round2(cost), stock, minStock, unit: normalizeProductUnit(productForm.unit), active: true, priority, createdAt: new Date().toISOString(), purchaseDate: productForm.purchaseDate || undefined, expiryDate: productForm.expiryDate || undefined }
     setProducts((prev) => [newProduct, ...prev])
-    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado: ${newProduct.name}${newProduct.barcode ? ' (' + newProduct.barcode + ')' : ''}` })
-    notify('success', `Producto registrado: ${newProduct.name}`)
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado: ${productTitle(newProduct)}${newProduct.barcode ? ' (' + newProduct.barcode + ')' : ''}` })
+    notify('success', `Producto registrado: ${productTitle(newProduct)}`)
     setProductForm(emptyProductForm())
     return true
   }
@@ -1178,16 +1246,21 @@ export default function App() {
     if (!Number.isFinite(minStock) || minStock < 0) { notify('warning', 'El stock mínimo debe ser un número válido (0 o mayor).'); return false }
     const category = resolveCategory(productForm.category)
     if (!category) return false
+    const priority = parseProductPriority(productForm.priority)
+    if (priority === null) return false
+    const brand = resolveBrand(productForm.brand)
     const updated: Product = {
       ...prev,
       name,
       barcode,
       category,
-      brand: productForm.brand.trim() || undefined,
+      brand,
       salePrice: round2(salePrice),
       cost: round2(cost),
       minStock,
       unit: normalizeProductUnit(productForm.unit),
+      priority,
+      createdAt: prev.createdAt || new Date().toISOString(),
       purchaseDate: productForm.purchaseDate || undefined,
       expiryDate: productForm.expiryDate || undefined,
       // Proveedor, existencias, estado e identificador se conservan intactos.
@@ -1202,7 +1275,7 @@ export default function App() {
         ? { ...c, products: c.products.map((n) => n === prev.name ? name : n) }
         : c))
     }
-    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: updated.barcode || updated.id, amount: 0, text: `Producto actualizado: ${prev.name} → ${updated.name}${prev.supplier ? ` · proveedor conservado (${prev.supplier})` : ''}` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: updated.barcode || updated.id, amount: 0, text: `Producto actualizado: ${prev.name} → ${updated.name}${prev.brand !== updated.brand ? ` · marca ${prev.brand || '—'} → ${updated.brand || '—'}` : ''}${prev.supplier ? ` · proveedor conservado (${prev.supplier})` : ''}` })
     notify('success', `Producto actualizado: ${updated.name}`)
     setShowProductForm(false)
     setEditingProductId(null)
@@ -1291,7 +1364,7 @@ export default function App() {
     if (adjustType === 'disminuir') nextStock = p.stock - qty
     if (adjustType === 'conteo') nextStock = qty
     if (nextStock < 0) { notify('error', 'No se permite stock negativo.'); return }
-    setProducts((prev) => prev.map((x) => x.id === adjustProductId ? { ...x, stock: nextStock } : x))
+    setProducts((prev) => prev.map((x) => x.id === adjustProductId ? { ...x, stock: nextStock, ...(nextStock === 0 ? { expiryDate: undefined } : {}) } : x))
     const now = new Date().toTimeString().slice(0, 5)
     const delta = nextStock - p.stock
     pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: ajuste inventario', ref: `AJ-${p.barcode || p.id}`, amount: 0, text: `Ajuste ${p.name}: ${delta >= 0 ? '+' : ''}${delta} (stock ${p.stock} -> ${nextStock}) - ${reason}` })
@@ -1301,8 +1374,10 @@ export default function App() {
 
   function updatePurchaseProduct(idx: number, lookup: string) {
     const q = lookup.trim().toLowerCase()
-    const found = products.find((p) => p.barcode.toLowerCase() === q || p.name.toLowerCase() === q)
-      || products.find((p) => p.name.toLowerCase().includes(q) || p.barcode.toLowerCase().includes(q))
+    const found = q ? (
+      products.find((p) => p.barcode.toLowerCase() === q || p.name.toLowerCase() === q || productTitle(p).toLowerCase() === q)
+      || products.find((p) => productTitle(p).toLowerCase().includes(q) || p.name.toLowerCase().includes(q) || p.barcode.toLowerCase().includes(q))
+    ) : undefined
     const lines = [...purchaseForm.lines]
     lines[idx] = found ? { ...lines[idx], lookup, productId: found.id, unitCost: found.cost } : { ...lines[idx], lookup, productId: '' }
     setPurchaseForm({ ...purchaseForm, lines })
@@ -1310,9 +1385,30 @@ export default function App() {
 
   function resetPurchaseForm() {
     const first = products[0]
-    setPurchaseForm({ supplier: '', date: TODAY, status: 'recibida', lines: [{ productId: first?.id || '', lookup: first?.name || '', quantity: 1, unitCost: first?.cost || 0 }] })
+    setPurchaseForm({ supplier: '', date: TODAY, status: 'recibida', lines: [{ productId: first?.id || '', lookup: first ? productTitle(first) : '', quantity: 1, unitCost: first?.cost || 0, expiryDate: '' }] })
     setPurchaseNewProductOpen(false)
     setPurchaseNewProduct(emptyPurchaseNewProduct())
+  }
+
+  /** Abre "Nueva compra" con un producto de la lista de planificación ya cargado. */
+  function openPurchaseForProduct(p: Product) {
+    setActive('productos')
+    setInvTab('compras')
+    setPurchaseForm({
+      supplier: p.supplier || '',
+      date: TODAY,
+      status: 'recibida',
+      lines: [{
+        productId: p.id,
+        lookup: productTitle(p),
+        quantity: Math.max(1, Math.ceil(p.minStock - p.stock)),
+        unitCost: p.cost,
+        expiryDate: '',
+      }],
+    })
+    setPurchaseNewProductOpen(false)
+    setPurchaseNewProduct(emptyPurchaseNewProduct())
+    setShowPurchaseForm(true)
   }
 
   function closePurchaseForm() {
@@ -1353,52 +1449,69 @@ export default function App() {
     if (!category) return
     const supplierName = resolveSupplier(rawSupplier)
     if (!supplierName) return
+    const brand = resolveBrand(purchaseNewProduct.brand)
     const id = makeId('p')
     const newProduct: Product = {
-      id, name, barcode: newBarcode, category,
-      brand: purchaseNewProduct.brand.trim() || undefined,
+      id, name, barcode: newBarcode, category, brand,
       supplier: supplierName, salePrice: round2(salePrice), cost: round2(cost), stock: 0,
       minStock, unit: normalizeProductUnit(purchaseNewProduct.unit), active: true,
+      createdAt: new Date().toISOString(),
     }
     setProducts((prev) => [newProduct, ...prev])
     setPurchaseForm((prev) => ({
       ...prev,
       supplier: prev.supplier || supplierName,
-      lines: [...prev.lines, { productId: id, lookup: name, quantity: 1, unitCost: cost }],
+      lines: [...prev.lines, { productId: id, lookup: productTitle(newProduct), quantity: 1, unitCost: cost, expiryDate: '' }],
     }))
-    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado desde compra: ${name}${newProduct.barcode ? ` (${newProduct.barcode})` : ''}` })
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: producto', ref: newProduct.barcode || id, amount: 0, text: `Producto registrado desde compra: ${productTitle(newProduct)}${newProduct.barcode ? ` (${newProduct.barcode})` : ''}` })
     setPurchaseNewProduct({ ...emptyPurchaseNewProduct(), supplier: supplierName })
     setPurchaseNewProductOpen(false)
     notify('success', `Producto "${name}" creado y agregado a la lista de compra.`)
   }
 
-  function addReceivedLinesToStock(lines: Purchase['lines']) {
+  function addReceivedLinesToStock(lines: Purchase['lines'], purchaseDate?: string) {
     // Agrupa por producto: si una compra trae el mismo producto en varias líneas, se suma todo el stock.
     const addQty: Record<string, number> = {}
     const nextCost: Record<string, number> = {}
+    const nextExpiry: Record<string, string> = {}
     for (const line of lines) {
       if (!line.productId || !Number.isFinite(line.quantity) || line.quantity <= 0 || !Number.isFinite(line.unitCost) || line.unitCost < 0) continue
       addQty[line.productId] = (addQty[line.productId] || 0) + line.quantity
       nextCost[line.productId] = line.unitCost
+      const expiry = (line.expiryDate || '').trim()
+      if (expiry && isValidDateOnly(expiry)) {
+        // Si el mismo producto llega en varios lotes, se vigila la caducidad más próxima.
+        nextExpiry[line.productId] = !nextExpiry[line.productId] || expiry < nextExpiry[line.productId] ? expiry : nextExpiry[line.productId]
+      }
     }
     if (Object.keys(addQty).length === 0) return
     setProducts((prev) => prev.map((p) => addQty[p.id]
-      ? { ...p, stock: p.stock + addQty[p.id], cost: nextCost[p.id] !== undefined ? nextCost[p.id] : p.cost }
+      ? {
+        ...p,
+        stock: p.stock + addQty[p.id],
+        cost: nextCost[p.id] !== undefined ? nextCost[p.id] : p.cost,
+        purchaseDate: purchaseDate && isValidDateOnly(purchaseDate) ? purchaseDate : p.purchaseDate,
+        // Si no había existencias, la caducidad anterior ya no aplica; se usa la del nuevo lote.
+        expiryDate: p.stock <= 0 ? nextExpiry[p.id] : (nextExpiry[p.id] && p.expiryDate ? (nextExpiry[p.id] < p.expiryDate ? nextExpiry[p.id] : p.expiryDate) : nextExpiry[p.id] || p.expiryDate),
+      }
       : p))
   }
 
   function submitPurchase(status: 'recibida' | 'borrador') {
     if (!purchaseForm.supplier.trim()) { notify('warning', 'Selecciona o escribe un proveedor para la compra.'); return }
+    if (!isValidDateOnly(purchaseForm.date)) { notify('warning', 'Escribe una fecha de recepción válida.'); return }
     const lines: Purchase['lines'] = []
     for (const l of purchaseForm.lines) {
       if (!l.productId && !l.lookup.trim()) continue
       const pr = products.find((x) => x.id === l.productId)
       if (!pr) { notify('warning', `Selecciona un producto válido en la compra (${l.lookup.trim() || 'línea sin producto'}).`); return }
       const quantity = Number(l.quantity)
-      if (!Number.isFinite(quantity) || quantity <= 0) { notify('warning', `Cantidad inválida para ${pr.name}: debe ser mayor a 0.`); return }
+      if (!Number.isFinite(quantity) || quantity <= 0) { notify('warning', `Cantidad inválida para ${productTitle(pr)}: debe ser mayor a 0.`); return }
       const unitCost = Number(l.unitCost)
-      if (!Number.isFinite(unitCost) || unitCost < 0) { notify('warning', `Costo inválido para ${pr.name}: no puede ser negativo.`); return }
-      lines.push({ productId: pr.id, productName: pr.name, barcode: pr.barcode, quantity, unitCost: round2(unitCost) })
+      if (!Number.isFinite(unitCost) || unitCost < 0) { notify('warning', `Costo inválido para ${productTitle(pr)}: no puede ser negativo.`); return }
+      const expiryDate = l.expiryDate.trim()
+      if (expiryDate && !isValidDateOnly(expiryDate)) { notify('warning', `Fecha de caducidad inválida para ${productTitle(pr)}: usa una fecha válida (AAAA-MM-DD).`); return }
+      lines.push({ productId: pr.id, productName: pr.name, barcode: pr.barcode, quantity, unitCost: round2(unitCost), expiryDate: expiryDate || undefined })
     }
     if (lines.length === 0) { notify('warning', 'Agrega al menos un producto a la compra.'); return }
     const supplierName = resolveSupplier(purchaseForm.supplier)
@@ -1409,7 +1522,7 @@ export default function App() {
     const purchase: Purchase = { id: makeId('c'), folio, supplier: supplierName, date: `${purchaseForm.date} ${now}`, status, lines, total }
     setPurchases((prev) => [purchase, ...prev])
     if (status === 'recibida') {
-      addReceivedLinesToStock(lines)
+      addReceivedLinesToStock(lines, purchaseForm.date)
       pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: compra', ref: folio, amount: total, text: `Compra ${folio} recibida (${purchase.supplier}) - ${mxn(total)}` })
     } else {
       pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: compra', ref: folio, amount: total, text: `Compra ${folio} guardada como borrador (${purchase.supplier})` })
@@ -1425,7 +1538,7 @@ export default function App() {
     const pu = purchases.find((x) => x.id === id)
     if (!pu || pu.status !== 'borrador') return
     setPurchases((prev) => prev.map((x) => x.id === id ? { ...x, status: 'recibida' } : x))
-    addReceivedLinesToStock(pu.lines)
+    addReceivedLinesToStock(pu.lines, pu.date.slice(0, 10))
     pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: compra', ref: pu.folio, amount: pu.total, text: `Compra ${pu.folio} recibida (${pu.supplier}) - ${mxn(pu.total)}` })
     notify('success', `Compra ${pu.folio} recibida — ${mxn(pu.total)}`)
   }
@@ -1447,7 +1560,7 @@ export default function App() {
     for (const [productId, qty] of Object.entries(demand)) {
       const product = products.find((p) => p.id === productId)
       if (!product) continue
-      if (product.stock < qty) blockers.push(`${product.name} (stock actual ${product.stock}, se necesitan ${qty})`)
+      if (product.stock < qty) blockers.push(`${productTitle(product)} (stock actual ${product.stock}, se necesitan ${qty})`)
     }
     return blockers
   }
@@ -1463,9 +1576,11 @@ export default function App() {
         return
       }
       const demand = purchaseDemand(pu.lines)
-      setProducts((prev) => prev.map((p) => demand[p.id]
-        ? { ...p, stock: Math.max(0, Math.round((p.stock - demand[p.id]) * 1000) / 1000) }
-        : p))
+      setProducts((prev) => prev.map((p) => {
+        if (!demand[p.id]) return p
+        const nextStock = Math.max(0, Math.round((p.stock - demand[p.id]) * 1000) / 1000)
+        return nextStock === 0 ? { ...p, stock: 0, expiryDate: undefined } : { ...p, stock: nextStock }
+      }))
       reversedStock = true
     }
     setPurchases((prev) => prev.filter((x) => x.id !== pu.id))
@@ -1485,6 +1600,7 @@ export default function App() {
     setCuts([...snapshot.cuts].sort(byDateTimeDesc))
     setActivity([...snapshot.activity].sort(byDateTimeDesc))
     setCategories(snapshot.categories)
+    setBrands(snapshot.brands || [])
     setSuppliers([...snapshot.suppliers].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)).map((s) => ({ id: s.id, name: s.name, visitDays: s.visitDays })))
     setPersons([...snapshot.persons].sort((a, b) => a.name.localeCompare(b.name, 'es') || byIdDesc(a.id, b.id)))
     setCombos(snapshot.combos.map((c) => ({ ...c, products: Array.isArray(c.products) ? c.products : [], status: c.status === 'inactivo' ? 'inactivo' : 'activo' })))
@@ -1581,6 +1697,10 @@ export default function App() {
   }, [hydrated, categories, persistRetry])
   useEffect(() => {
     if (!hydrated) return
+    saveCollection('brands', brands).catch(reportStorageError)
+  }, [hydrated, brands, persistRetry])
+  useEffect(() => {
+    if (!hydrated) return
     // La impresora física concreta es preferencia local del equipo; la nube solo recibe la configuración general.
     saveMetaValue('printer', withoutPrinterDevice(printer)).catch(reportStorageError)
   }, [hydrated, printer, persistRetry])
@@ -1618,7 +1738,7 @@ export default function App() {
     if (!hydrated) return
     autoBackupDirtyRef.current = true
     scheduleAutoBackup(700)
-  }, [hydrated, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates])
+  }, [hydrated, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates])
 
   // Último intento de respaldo al cerrar la ventana de Windows (si hubo cambios pendientes).
   useEffect(() => {
@@ -1694,6 +1814,7 @@ export default function App() {
         combos: s.combos,
         suppliers: s.suppliers,
         categories: s.categories,
+        brands: s.brands,
       },
       { printer: withoutPrinterDevice(normalizePrinterSettings(s.printer)), ticketTemplates: s.customTemplates },
     )
@@ -2129,7 +2250,7 @@ export default function App() {
       if (!base || !payloadsEqual(base, local)) void runCloudSync(false)
     }, 900)
     return () => window.clearTimeout(timer)
-  }, [hydrated, cloudConfig, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, printer, customTemplates])
+  }, [hydrated, cloudConfig, products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands, printer, customTemplates])
 
   // Enlace para otro dispositivo: https://.../#nube=<código> (al abrir o al pegar el enlace en la misma pestaña)
   useEffect(() => {
@@ -2191,6 +2312,81 @@ export default function App() {
     if (productForm.category === name) setProductForm((prev) => ({ ...prev, category: '' }))
     if (editingCategory === name) { setEditingCategory(null); setEditCategoryValue('') }
     notify('success', `Categoría eliminada: ${name}`)
+  }
+
+  function addBrand() {
+    const name = newBrand.trim()
+    if (!name) { notify('warning', 'Escribe el nombre de la marca.'); return }
+    if (brands.some((b) => brandKey(b) === brandKey(name)) || products.some((p) => p.brand && brandKey(p.brand) === brandKey(name))) {
+      notify('warning', `La marca "${name}" ya existe.`); return
+    }
+    const canonical = resolveBrand(name) || name
+    setNewBrand('')
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: marca', ref: canonical, amount: 0, text: `Marca registrada: ${canonical}` })
+    notify('success', `Marca agregada: ${canonical}`)
+  }
+
+  function startEditBrand(name: string) {
+    setEditingBrand(name)
+    setEditBrandValue(name)
+  }
+
+  function saveBrandEdit() {
+    const prevName = editingBrand
+    if (!prevName) return
+    const name = editBrandValue.trim()
+    if (!name) { notify('warning', 'Escribe el nombre de la marca.'); return }
+    if (name === prevName) { setEditingBrand(null); setEditBrandValue(''); return }
+    if (brands.some((b) => b !== prevName && brandKey(b) === brandKey(name)) || products.some((p) => p.brand && brandKey(p.brand) === brandKey(name) && brandKey(p.brand) !== brandKey(prevName))) {
+      notify('warning', `La marca "${name}" ya existe.`); return
+    }
+    const prevKey = brandKey(prevName)
+    setBrands((prev) => prev.map((b) => b === prevName ? name : b).sort((a, b) => a.localeCompare(b, 'es')))
+    setProducts((prev) => prev.map((p) => p.brand && brandKey(p.brand) === prevKey ? { ...p, brand: name } : p))
+    setProductForm((prev) => prev.brand && brandKey(prev.brand) === prevKey ? { ...prev, brand: name } : prev)
+    setPurchaseNewProduct((prev) => prev.brand && brandKey(prev.brand) === prevKey ? { ...prev, brand: name } : prev)
+    const now = new Date().toTimeString().slice(0, 5)
+    pushActivity({ id: makeId('ac'), date: TODAY, time: now, type: 'registro', detail: 'Registro: marca', ref: name, amount: 0, text: `Marca actualizada: ${prevName} → ${name}` })
+    setEditingBrand(null)
+    setEditBrandValue('')
+    notify('success', `Marca actualizada: ${prevName} → ${name}`)
+  }
+
+  function deleteBrand(name: string) {
+    const inUse = products.filter((p) => p.brand && brandKey(p.brand) === brandKey(name)).length
+    if (inUse > 0) { notify('warning', `No se puede eliminar "${name}": ${inUse} producto(s) la usan.`); return }
+    const key = brandKey(name)
+    setBrands((prev) => prev.filter((b) => b !== name))
+    setProductForm((prev) => prev.brand && brandKey(prev.brand) === key ? { ...prev, brand: '' } : prev)
+    setPurchaseNewProduct((prev) => prev.brand && brandKey(prev.brand) === key ? { ...prev, brand: '' } : prev)
+    if (editingBrand === name) { setEditingBrand(null); setEditBrandValue('') }
+    pushActivity({ id: makeId('ac'), date: TODAY, time: new Date().toTimeString().slice(0, 5), type: 'registro', detail: 'Registro: marca', ref: name, amount: 0, text: `Marca eliminada: ${name}` })
+    notify('success', `Marca eliminada: ${name}`)
+  }
+
+  function openAlertDetail(alert: AlertItem) {
+    setAlertsOpen(false)
+    setMobileNavOpen(false)
+    if (alert.productId) {
+      const product = products.find((p) => p.id === alert.productId)
+      setActive('productos')
+      setInvTab('productos')
+      setInvCategory('todas')
+      setInvStatus('todos')
+      setInvQuery(product ? productTitle(product) : '')
+    }
+    setSelectedAlert(alert)
+  }
+
+  function openComboForAlertProduct(alert: AlertItem) {
+    const product = alert.productId ? products.find((p) => p.id === alert.productId) : null
+    setSelectedAlert(null)
+    if (!product) return
+    setAlertsOpen(false)
+    setActive('combos')
+    setComboForm({ ...emptyComboForm, productIds: [product.id] })
+    setShowComboForm(true)
+    notify('info', `${productTitle(product)} se agregó al combo de salida. Elige al menos otro producto y define el precio.`)
   }
 
   function openNewSupplier() {
@@ -2469,7 +2665,7 @@ export default function App() {
         {
           products: snapshot.products, sales: snapshot.sales, purchases: snapshot.purchases, cuts: snapshot.cuts,
           activity: snapshot.activity, persons: snapshot.persons, combos: snapshot.combos, suppliers: snapshot.suppliers,
-          categories: snapshot.categories,
+          categories: snapshot.categories, brands: snapshot.brands || [],
         },
         { printer: restoredPrinter, ticketTemplates: snapshot.meta.ticketTemplates },
       )
@@ -2618,16 +2814,45 @@ export default function App() {
     )
   }
 
-  const alerts = useMemo(() => {
-    const list = [] as { id: string; level: string; text: string }[]
+  const alerts = useMemo<AlertItem[]>(() => {
+    const list: AlertItem[] = []
+    const rank: Record<AlertLevel, number> = { Caducado: 0, 'Por caducar': 1, Agotado: 2, 'Bajo stock': 3, Cancelación: 4 }
     for (const p of products) {
       if (!p.active) continue
-      if (p.stock === 0) list.push({ id: `ag-${p.id}`, level: 'Agotado', text: `${p.name} — stock 0 (mín. ${p.minStock})` })
-      else if (p.stock <= p.minStock) list.push({ id: `bk-${p.id}`, level: 'Bajo stock', text: `${p.name} — stock ${p.stock} / mín. ${p.minStock}` })
-      else if (p.stock > Math.max(p.minStock * 3, 20)) list.push({ id: `sb-${p.id}`, level: 'Sobrante', text: `${p.name} — stock alto (${p.stock}), mínimo ${p.minStock}` })
+      const title = productTitle(p)
+      const supplierNote = p.supplier ? ` Proveedor: ${p.supplier}.` : ''
+      if (p.stock > 0 && p.expiryDate && isValidDateOnly(p.expiryDate)) {
+        const daysLeft = daysUntil(p.expiryDate, TODAY)
+        if (daysLeft <= 0) {
+          list.push({
+            id: `exp-${p.id}`, level: 'Caducado', productId: p.id, date: p.expiryDate, daysLeft,
+            text: `${title} — caducó ${daysLeft === 0 ? 'hoy' : `hace ${Math.abs(daysLeft)} día(s)`}`,
+            detail: `La fecha de caducidad (${p.expiryDate}) ya llegó y aún hay ${p.stock} ${p.unit} en existencia. Revisa si el producto se caducó; si no se ha vendido, sepáralo, devuélvelo o úsalo en un combo de salida.${supplierNote}`,
+          })
+        } else if (daysLeft <= EXPIRY_ALERT_DAYS) {
+          list.push({
+            id: `expw-${p.id}`, level: 'Por caducar', productId: p.id, date: p.expiryDate, daysLeft,
+            text: `${title} — caduca en ${daysLeft} día(s) (${p.expiryDate})`,
+            detail: `Faltan ${daysLeft} día(s) para que caduque y aún hay ${p.stock} ${p.unit} en existencia. Revisa si no se ha vendido: considera devolverlo o usarlo en un combo de salida.${supplierNote}`,
+          })
+        }
+      }
+      if (p.stock === 0) {
+        list.push({
+          id: `ag-${p.id}`, level: 'Agotado', productId: p.id,
+          text: `${title} — stock 0 (mín. ${p.minStock})`,
+          detail: `Sin existencias. Stock mínimo: ${p.minStock} ${p.unit}.${supplierNote}`,
+        })
+      } else if (p.stock <= p.minStock) {
+        list.push({
+          id: `bk-${p.id}`, level: 'Bajo stock', productId: p.id,
+          text: `${title} — stock ${p.stock} / mín. ${p.minStock}`,
+          detail: `Quedan ${p.stock} ${p.unit} y el stock mínimo es ${p.minStock}.${supplierNote}`,
+        })
+      }
     }
-    return list
-  }, [products])
+    return list.sort((a, b) => rank[a.level] - rank[b.level] || a.text.localeCompare(b.text, 'es'))
+  }, [products, TODAY])
 
   if (!hydrated) {
     return (
@@ -2713,22 +2938,33 @@ export default function App() {
               </button>
             )}
             <div className="relative">
-              <button onClick={() => setAlertsOpen((v) => !v)} aria-label={`Alertas activas: ${alerts.length}`} className="inline-flex items-center gap-gutter-sm px-gutter-sm py-gutter-xs rounded border border-outline-variant bg-surface-container-low hover:bg-surface-container transition-colors">
+              <button type="button" onClick={() => setAlertsOpen((v) => !v)} aria-label={`Alertas activas: ${alerts.length}`} aria-expanded={alertsOpen} className="inline-flex items-center gap-gutter-sm px-gutter-sm py-gutter-xs rounded border border-outline-variant bg-surface-container-low hover:bg-surface-container transition-colors">
                 <span className="material-symbols-outlined text-title-md text-warning" aria-hidden="true">notifications_active</span>
                 <span className="font-label text-label-md text-on-surface">Alertas</span>
-                <span role="status" className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-full bg-error text-on-error font-label text-label-sm tabular-nums"><span>{alerts.length}</span></span>
+                {alerts.length > 0 && (
+                  <span role="status" className="inline-flex items-center justify-center min-w-5 px-gutter-sm py-gutter-xs rounded-full bg-error text-on-error font-label text-label-sm tabular-nums"><span>{alerts.length}</span></span>
+                )}
               </button>
               {alertsOpen && (
-                <div className="absolute right-0 mt-2 w-[360px] max-h-96 overflow-y-auto rounded-md border border-outline-variant bg-surface-container-lowest shadow-lg p-gutter-sm z-40">
-                  <p className="font-label text-label-md text-on-surface mb-gutter-sm">Alertas (desde datos)</p>
+                <div className="absolute right-0 mt-2 w-[380px] max-w-[90vw] max-h-96 overflow-y-auto rounded-md border border-outline-variant bg-surface-container-lowest shadow-lg p-gutter-sm z-40">
+                  <p className="font-label text-label-md text-on-surface mb-gutter-sm">Alertas{ alerts.length > 0 ? ` (${alerts.length})` : '' }</p>
                   <div className="flex flex-col gap-gutter-sm">
                     {alerts.map((a) => (
-                      <div key={a.id} className="rounded border border-outline-variant bg-surface-container-low p-gutter-sm">
-                        <span className={`inline-flex px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${a.level === 'Agotado' ? 'bg-error-container text-on-error-container' : a.level === 'Bajo stock' ? 'bg-warning-container text-on-warning-container' : 'bg-info-container text-on-info-container'}`}>{a.level}</span>
-                        <p className="mt-gutter-xs font-body text-body-md text-on-surface">{a.text}</p>
-                      </div>
+                      <button
+                        key={a.id}
+                        type="button"
+                        onClick={() => openAlertDetail(a)}
+                        aria-label={`Ver alerta: ${a.text}`}
+                        className="w-full text-left rounded border border-outline-variant bg-surface-container-low p-gutter-sm hover:border-primary hover:bg-surface-container transition-colors flex items-start justify-between gap-gutter-sm"
+                      >
+                        <span className="min-w-0 flex flex-col items-start gap-gutter-xs">
+                          <span className={`inline-flex px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${alertLevelPill(a.level)}`}>{a.level}</span>
+                          <span className="font-body text-body-md text-on-surface">{a.text}</span>
+                        </span>
+                        <span className="material-symbols-outlined text-title-md text-on-surface-variant shrink-0" aria-hidden="true">chevron_right</span>
+                      </button>
                     ))}
-                    {alerts.length === 0 && <p className="font-body text-body-sm text-on-surface-variant">Sin alertas por ahora.</p>}
+                    {alerts.length === 0 && <p className="font-body text-body-sm text-on-surface-variant">Sin alertas por ahora. Todo el inventario está en orden.</p>}
                   </div>
                 </div>
               )}
@@ -2903,7 +3139,7 @@ export default function App() {
                             if (scan.trim()) { addByScan(scan) }
                             else if (cart.length > 0) { cashInputRef.current?.focus() }
                           }
-                        }} type="search" placeholder="Escanea código SICAR o busca por nombre o categoría..." className="w-full pl-10 pr-gutter-md py-gutter-sm rounded bg-surface-container-lowest border border-primary text-on-surface font-body text-body-md placeholder:text-on-surface-variant focus:border-primary focus:ring-2 focus:ring-primary" />
+                        }} type="search" placeholder="Escanea código SICAR o busca por marca, nombre o categoría..." className="w-full pl-10 pr-gutter-md py-gutter-sm rounded bg-surface-container-lowest border border-primary text-on-surface font-body text-body-md placeholder:text-on-surface-variant focus:border-primary focus:ring-2 focus:ring-primary" />
                       </div>
                     </label>
                     <button type="button" onClick={() => addByScan(scan)} className="px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg">Agregar</button>
@@ -2926,7 +3162,7 @@ export default function App() {
                         <tr key={line.key} onClick={() => setSelectedCartIndex(idx)} className={`transition-colors cursor-pointer ${selectedCartIndex === idx ? 'bg-primary-95 ring-1 ring-inset ring-primary' : 'hover:bg-surface-container-low'}`}>
                           <td className="px-gutter-sm py-gutter-sm font-mono text-mono-sm text-on-surface-variant tabular-nums">{line.barcode}</td>
                           <td className="px-gutter-sm py-gutter-sm">
-                            <span className="font-title text-title-md text-on-surface">{line.name}</span>
+                            <span className="font-title text-title-md text-on-surface">{productTitle({ brand: products.find((p) => p.id === line.productId)?.brand, name: line.name })}</span>
                             {line.isCombo && (
                               <p className="font-body text-body-sm text-on-surface-variant">Combo: {(line.comboItems || []).map((i) => `${i.quantity}× ${i.name}`).join(' + ')} · normal {mxn(line.price)} c/u</p>
                             )}
@@ -2974,7 +3210,7 @@ export default function App() {
                           <div className="flex items-start justify-between gap-gutter-xs">
                             <div>
                               <p className="font-title text-title-sm text-on-surface">{combo.name}</p>
-                              <p className="font-body text-body-sm text-on-surface-variant">{combo.products.join(' + ')}</p>
+                              <p className="font-body text-body-sm text-on-surface-variant">{(comboProductsOf(combo, products).map(productTitle).join(' + ')) || combo.products.join(' + ')}</p>
                             </div>
                             {available <= 0 && <span className="shrink-0 px-gutter-xs py-0.5 rounded-full bg-error-container text-on-error-container font-label text-label-sm">Sin stock</span>}
                           </div>
@@ -3206,7 +3442,7 @@ export default function App() {
                               {selected.lines.map((l,i)=>(
                                 <div key={i} className="flex items-start justify-between gap-gutter-sm font-body text-body-sm">
                                   <div className="min-w-0">
-                                    <span className="text-on-surface">{l.quantity} x {l.name}</span>
+                                    <span className="text-on-surface">{l.quantity} x {productTitle({ brand: products.find((p) => p.id === l.productId)?.brand, name: l.name })}</span>
                                     {l.isCombo && <span className="ml-gutter-xs inline-flex px-gutter-xs py-0.5 rounded-full bg-primary-95 text-primary font-label text-label-sm">Combo</span>}
                                     {l.isCombo && <p className="font-body text-body-sm text-on-surface-variant">Normal {mxn((l.regularPrice ?? l.price) * l.quantity)} · Descuento -{mxn(l.discount * l.quantity)}</p>}
                                   </div>
@@ -3259,7 +3495,8 @@ export default function App() {
               if (invStatus === 'bajo' && !(p.active && p.stock > 0 && p.stock <= p.minStock)) return false
               if (invStatus === 'agotado' && !(p.active && p.stock === 0)) return false
               if (q) {
-                const hay = `${p.name} ${p.barcode} ${p.category} ${p.brand || ''}`.toLowerCase()
+                // Incluye "Marca · Nombre" para que las alertas y búsquedas por título encuentren el producto.
+                const hay = `${productTitle(p)} ${p.name} ${p.barcode} ${p.category} ${p.brand || ''}`.toLowerCase()
                 if (!hay.includes(q)) return false
               }
               return true
@@ -3267,10 +3504,83 @@ export default function App() {
             const inventoryValue = products.reduce((sum,p)=> sum + (p.stock * p.cost), 0)
             const low = products.filter((p)=>p.active && p.stock>0 && p.stock<=p.minStock)
             const out = products.filter((p)=>p.active && p.stock===0)
-            const over = products.filter((p)=>p.active && p.stock > Math.max(p.minStock*3, 20))
             const statusPill = (p: Product) => p.stock===0 ? <span className="px-gutter-sm py-gutter-xs rounded-full bg-error-container text-on-error-container font-label text-label-sm">Agotado</span>
               : p.stock<=p.minStock ? <span className="px-gutter-sm py-gutter-xs rounded-full bg-warning-container text-on-warning-container font-label text-label-sm">Bajo stock</span>
               : <span className="px-gutter-sm py-gutter-xs rounded-full bg-success-container text-on-success-container font-label text-label-sm">Normal</span>
+            const supplierLabel = (p: Product) => p.supplier || 'Sin proveedor'
+            const priorityRank = (p: Product) => (p.priority && p.priority >= 1 && p.priority <= 5 ? p.priority : 99)
+            const createdTime = (p: Product) => (p.createdAt ? Date.parse(p.createdAt) || 0 : 0)
+            const createdDateLabel = (p: Product) => {
+              if (!p.createdAt) return 'Sin fecha'
+              const date = new Date(p.createdAt)
+              return Number.isNaN(date.getTime()) ? 'Sin fecha' : date.toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' })
+            }
+            const planSupplierOptions = Array.from(new Set([
+              ...suppliers.map((s) => s.name),
+              ...products.filter((p) => p.active && p.supplier).map((p) => p.supplier as string),
+            ])).filter(Boolean).sort((a, b) => a.localeCompare(b, 'es'))
+            const planCandidates = products
+              .filter((p) => {
+                if (!p.active) return false
+                if (!planShowAll && !(p.stock <= p.minStock)) return false
+                if (planSupplier === 'todos') return true
+                if (planSupplier === '__sin__') return !p.supplier
+                return p.supplier === planSupplier
+              })
+              .sort((a, b) => {
+                if (planSort === 'nombre') return productTitle(a).localeCompare(productTitle(b), 'es')
+                if (planSort === 'creacion') return createdTime(b) - createdTime(a) || productTitle(a).localeCompare(productTitle(b), 'es')
+                const stockOrder = (p: Product) => (p.stock === 0 ? 0 : p.stock <= p.minStock ? 1 : 2)
+                return priorityRank(a) - priorityRank(b) || stockOrder(a) - stockOrder(b) || productTitle(a).localeCompare(productTitle(b), 'es')
+              })
+            const planGroups = new Map<string, Product[]>()
+            for (const p of planCandidates) {
+              const key = supplierLabel(p)
+              const list = planGroups.get(key) || []
+              list.push(p)
+              planGroups.set(key, list)
+            }
+            const planGroupKeys = [...planGroups.keys()].sort((a, b) => {
+              if (a === 'Sin proveedor') return 1
+              if (b === 'Sin proveedor') return -1
+              return a.localeCompare(b, 'es')
+            })
+            const renderPlanProduct = (p: Product) => {
+              const suggested = Math.max(0, p.minStock - p.stock)
+              const expiryInfo = p.expiryDate && isValidDateOnly(p.expiryDate)
+                ? { label: p.expiryDate, daysLeft: daysUntil(p.expiryDate, TODAY) }
+                : null
+              return (
+                <li key={p.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-gutter-sm p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">
+                  <div className="min-w-0 flex-1 flex flex-col gap-gutter-xs">
+                    <div className="flex flex-wrap items-center gap-gutter-xs">
+                      <span className="font-title text-title-md text-on-surface">{productTitle(p)}</span>
+                      {p.stock === 0
+                        ? <span className="px-gutter-sm py-0.5 rounded-full bg-error-container text-on-error-container font-label text-label-sm">Agotado</span>
+                        : p.stock <= p.minStock
+                          ? <span className="px-gutter-sm py-0.5 rounded-full bg-warning-container text-on-warning-container font-label text-label-sm">Bajo stock</span>
+                          : <span className="px-gutter-sm py-0.5 rounded-full bg-success-container text-on-success-container font-label text-label-sm">Suficiente</span>}
+                      <span className={`px-gutter-sm py-0.5 rounded-full font-label text-label-sm ${priorityRank(p) <= 2 ? 'bg-error-container text-on-error-container' : 'bg-surface-container text-on-surface-variant'}`}>{priorityLabel(p.priority)}</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-gutter-md gap-y-gutter-xs font-label text-label-sm text-on-surface-variant">
+                      <span>Proveedor: <span className="text-on-surface">{supplierLabel(p)}</span></span>
+                      <span>Stock: <span className={`font-mono ${p.stock === 0 ? 'text-error' : p.stock <= p.minStock ? 'text-warning' : 'text-success'}`}>{p.stock}</span> / mín. <span className="font-mono">{p.minStock}</span></span>
+                      <span>Faltante sugerido: <span className="font-mono text-on-surface">{suggested > 0 ? suggested : 0}</span></span>
+                      <span>Registrado: {createdDateLabel(p)}</span>
+                      {expiryInfo && (
+                        <span className={expiryInfo.daysLeft <= EXPIRY_ALERT_DAYS ? expiryInfo.daysLeft <= 0 ? 'text-error' : 'text-warning' : ''}>
+                          Caducidad: {expiryInfo.label}{expiryInfo.daysLeft <= EXPIRY_ALERT_DAYS ? expiryInfo.daysLeft <= 0 ? ' (caducado)' : ` (en ${expiryInfo.daysLeft} día(s))` : ''}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <button type="button" onClick={() => openPurchaseForProduct(p)} aria-label={`Comprar ${productTitle(p)}`} className="shrink-0 inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container">
+                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">add_shopping_cart</span>
+                    <span>Comprar</span>
+                  </button>
+                </li>
+              )
+            }
             const kardexRows = [
               ...purchases.flatMap((pu)=> pu.lines.map((l)=>({ date: pu.date, type:'Compra', ref: pu.folio, name:l.productName, entry:l.quantity, exit:0, user:'Admin', note: pu.supplier }))),
               ...sales.filter(s=>s.status!=='cancelada').flatMap((sa)=> (sa.lines||[]).map((l)=>({ date: `${sa.date} ${sa.time}`, type:'Venta', ref: sa.folio, name:l.name, entry:0, exit:l.quantity, user: sa.cashier, note:'' }))),
@@ -3361,7 +3671,7 @@ export default function App() {
                     <tbody className="divide-y divide-outline-variant">
                       {filtered.map((p) => (
                         <tr key={p.id} className="hover:bg-surface-container-low">
-                          <td className="px-gutter-md py-gutter-sm align-middle"><div className="flex flex-col"><span className="font-title text-title-md text-on-surface">{p.name}</span><span className="font-label text-label-sm text-on-surface-variant">{p.brand || p.supplier || '—'}</span></div></td>
+                          <td className="px-gutter-md py-gutter-sm align-middle"><div className="flex flex-col"><span className="font-title text-title-md text-on-surface">{productTitle(p)}</span><span className="font-label text-label-sm text-on-surface-variant">{p.category} · {p.supplier || 'Sin proveedor'}</span></div></td>
                           <td className="px-gutter-md py-gutter-sm align-middle font-mono text-mono-sm text-on-surface-variant">{p.barcode || '—'}</td>
                           <td className="px-gutter-md py-gutter-sm align-middle font-body text-body-md">{p.category}</td>
                           <td className="px-gutter-md py-gutter-sm align-middle text-right"><div className="font-mono text-mono-md text-on-surface font-medium">{mxn(p.salePrice)}</div><div className="font-mono text-mono-sm text-on-surface-variant">Costo: {mxn(p.cost)}</div></td>
@@ -3389,32 +3699,67 @@ export default function App() {
                   </table>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md">
-                  <article className="p-gutter-md rounded-md bg-surface-container-low border border-outline-variant">
-                    <h3 className="font-title text-title-md text-on-surface mb-gutter-sm">Faltantes / Reabasto</h3>
-                    <div className="flex flex-col gap-gutter-xs">
-                      {[...out, ...low.filter((p: Product)=>p.stock>0)].map((p: Product)=> (
-                        <div key={p.id} className="flex items-center justify-between gap-gutter-sm py-gutter-xs border-b border-outline-variant last:border-0">
-                          <div><p className="font-body text-body-md text-on-surface">{p.name}</p><p className="font-label text-label-sm text-on-surface-variant">Proveedor: {p.supplier || '—'}</p></div>
-                          <div className="text-right"><p className={`font-mono text-mono-md ${p.stock===0?'text-error':'text-warning'}`}>Stock {p.stock} / mín {p.minStock}</p><p className="font-label text-label-sm text-on-surface-variant">Faltante sugerido: {Math.max(0, p.minStock - p.stock)}</p></div>
-                        </div>
-                      ))}
-                      {out.length===0 && low.length===0 && <p className="font-body text-body-md text-on-surface-variant">Sin faltantes.</p>}
+                <article className="p-gutter-md rounded-md bg-surface-container-low border border-outline-variant flex flex-col gap-gutter-md">
+                  <div className="flex flex-wrap items-start justify-between gap-gutter-sm">
+                    <div>
+                      <h3 className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
+                        <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">shopping_cart</span>
+                        <span>Productos a comprar</span>
+                      </h3>
+                      <p className="font-body text-body-sm text-on-surface-variant">Lista de reabasto por proveedor. Cambia el orden por nombre, creación o prioridad y registra la compra con un clic.</p>
                     </div>
-                  </article>
-                  <article className="p-gutter-md rounded-md bg-surface-container-low border border-outline-variant">
-                    <h3 className="font-title text-title-md text-on-surface mb-gutter-sm">Sobrantes / Lento movimiento</h3>
-                    <div className="flex flex-col gap-gutter-xs">
-                      {over.map((p: Product)=> (
-                        <div key={p.id} className="flex items-center justify-between gap-gutter-sm py-gutter-xs border-b border-outline-variant last:border-0">
-                          <div><p className="font-body text-body-md text-on-surface">{p.name}</p><p className="font-label text-label-sm text-on-surface-variant">Stock alto respecto a mínimo</p></div>
-                          <div className="text-right"><p className="font-mono text-mono-md text-on-surface">{p.stock} pzas</p><p className="font-label text-label-sm text-on-surface-variant">Valor inmovilizado: {mxn(p.stock * p.cost)}</p></div>
-                        </div>
-                      ))}
-                      {over.length===0 && <p className="font-body text-body-md text-on-surface-variant">Sin sobrantes detectados (regla simple: stock &gt; mín x3).</p>}
+                    <span className="px-gutter-sm py-gutter-xs rounded-full bg-surface-container-lowest border border-outline-variant font-label text-label-sm text-on-surface-variant">{planCandidates.length} producto(s)</span>
+                  </div>
+                  <div className="flex flex-wrap items-end gap-gutter-sm">
+                    <label className="flex flex-col gap-gutter-xs min-w-44">
+                      <span className="font-label text-label-sm text-on-surface-variant">Proveedor</span>
+                      <select aria-label="Filtrar por proveedor" value={planSupplier} onChange={(e) => setPlanSupplier(e.target.value)} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface">
+                        <option value="todos">Todos los proveedores</option>
+                        {planSupplierOptions.map((name) => <option key={name} value={name}>{name}</option>)}
+                        <option value="__sin__">Sin proveedor</option>
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-gutter-xs min-w-44">
+                      <span className="font-label text-label-sm text-on-surface-variant">Ordenar por</span>
+                      <select aria-label="Ordenar lista de compras" value={planSort} onChange={(e) => setPlanSort(e.target.value as 'prioridad' | 'nombre' | 'creacion')} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface">
+                        <option value="prioridad">Prioridad de compra</option>
+                        <option value="nombre">Nombre (A-Z)</option>
+                        <option value="creacion">Creación (más reciente)</option>
+                      </select>
+                    </label>
+                    <label className="inline-flex items-center gap-gutter-xs font-body text-body-sm text-on-surface py-gutter-sm cursor-pointer">
+                      <input type="checkbox" checked={planGroupBySupplier} onChange={(e) => setPlanGroupBySupplier(e.target.checked)} />
+                      <span>Separar por proveedor</span>
+                    </label>
+                    <label className="inline-flex items-center gap-gutter-xs font-body text-body-sm text-on-surface py-gutter-sm cursor-pointer">
+                      <input type="checkbox" checked={planShowAll} onChange={(e) => setPlanShowAll(e.target.checked)} />
+                      <span>Mostrar todos los productos activos</span>
+                    </label>
+                  </div>
+                  {planCandidates.length === 0 ? (
+                    <p className="font-body text-body-md text-on-surface-variant p-gutter-sm rounded border border-outline-variant bg-surface-container-lowest">{planShowAll ? 'No hay productos activos con estos filtros.' : 'Sin faltantes por ahora. Todo el inventario está por encima del stock mínimo.'}</p>
+                  ) : planGroupBySupplier ? (
+                    <div className="flex flex-col gap-gutter-md">
+                      {planGroupKeys.map((supplierName) => {
+                        const group = planGroups.get(supplierName) || []
+                        return (
+                          <section key={supplierName} aria-label={`Productos a comprar de ${supplierName}`} className="flex flex-col gap-gutter-xs">
+                            <div className="flex items-center justify-between gap-gutter-sm">
+                              <h4 className="font-label text-label-lg text-on-surface flex items-center gap-gutter-xs">
+                                <span className="material-symbols-outlined text-title-md text-on-surface-variant" aria-hidden="true">storefront</span>
+                                <span>{supplierName}</span>
+                              </h4>
+                              <span className="font-label text-label-sm text-on-surface-variant">{group.length} producto(s)</span>
+                            </div>
+                            <ul className="flex flex-col gap-gutter-xs">{group.map(renderPlanProduct)}</ul>
+                          </section>
+                        )
+                      })}
                     </div>
-                  </article>
-                </div>
+                  ) : (
+                    <ul className="flex flex-col gap-gutter-xs">{planCandidates.map(renderPlanProduct)}</ul>
+                  )}
+                </article>
               </>)}
 
               {invTab === 'proveedores' && (
@@ -3442,7 +3787,7 @@ export default function App() {
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-primary">{pu.folio}</td>
                             <td className="px-gutter-md py-gutter-sm font-body text-body-md">{pu.supplier}</td>
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface-variant">{pu.date}</td>
-                            <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm">{pu.lines.length}</td>
+                            <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm" title={pu.lines.map((l) => `${l.quantity}× ${purchaseLineTitle(l, products)}${l.expiryDate ? ` · caduca ${l.expiryDate}` : ''}`).join('\n')}>{pu.lines.length}</td>
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-md font-medium">{mxn(pu.total)}</td>
                             <td className="px-gutter-md py-gutter-sm"><span className={`px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${pu.status === 'cancelada' ? 'bg-error-container text-on-error-container' : 'bg-success-container text-on-success-container'}`}>{pu.status}</span></td>
                             <td className="px-gutter-md py-gutter-sm">
@@ -3467,7 +3812,7 @@ export default function App() {
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-primary">{pu.folio}</td>
                             <td className="px-gutter-md py-gutter-sm font-body text-body-md">{pu.supplier}</td>
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm text-on-surface-variant">{pu.date}</td>
-                            <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm">{pu.lines.length}</td>
+                            <td className="px-gutter-md py-gutter-sm font-mono text-mono-sm" title={pu.lines.map((l) => `${l.quantity}× ${purchaseLineTitle(l, products)}${l.expiryDate ? ` · caduca ${l.expiryDate}` : ''}`).join('\n')}>{pu.lines.length}</td>
                             <td className="px-gutter-md py-gutter-sm font-mono text-mono-md font-medium">{mxn(pu.total)}</td>
                             <td className="px-gutter-md py-gutter-sm"><span className="px-gutter-sm py-gutter-xs rounded-full bg-warning-container text-on-warning-container font-label text-label-sm">{pu.status}</span></td>
                             <td className="px-gutter-md py-gutter-sm">
@@ -3573,9 +3918,16 @@ export default function App() {
                         <Input label="Existencias" type="number" value={productForm.stock} onChange={(v) => setProductForm({ ...productForm, stock: v })} />
                       )}
                       <Input label="Stock mínimo*" type="number" value={productForm.minStock} onChange={(v) => setProductForm({ ...productForm, minStock: v })} required />
+                      <label className="flex flex-col gap-gutter-xs">
+                        <span className="font-label text-label-sm text-on-surface-variant">Prioridad de compra</span>
+                        <select value={productForm.priority} onChange={(e) => setProductForm({ ...productForm, priority: e.target.value })} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface">
+                          <option value="">Sin prioridad</option>
+                          {[1, 2, 3, 4, 5].map((n) => <option key={n} value={String(n)}>{priorityLabel(n)}</option>)}
+                        </select>
+                      </label>
                       <Input label="Fecha de compra" type="date" value={productForm.purchaseDate} onChange={(v) => setProductForm({ ...productForm, purchaseDate: v })} />
                       <Input label="Caducidad" type="date" value={productForm.expiryDate} onChange={(v) => setProductForm({ ...productForm, expiryDate: v })} />
-                      <p className="md:col-span-3 font-body text-body-sm text-on-surface-variant">{editingProductId ? 'El proveedor, las existencias y el estado del producto no cambian al editar esta información. Para existencias usa Ajustar stock o Registrar entrada.' : 'Si escribes una categoría o un proveedor que aún no existe, se registra automáticamente. La marca se agrega a la lista de marcas conocidas.'}</p>
+                      <p className="md:col-span-3 font-body text-body-sm text-on-surface-variant">{editingProductId ? 'El proveedor, las existencias y el estado del producto no cambian al editar esta información. Para existencias usa Ajustar stock o Registrar entrada.' : 'Si escribes una categoría, proveedor o marca que aún no existe, se registra automáticamente en su catálogo. La prioridad de compra (1 urgente a 5 mínima) ordena la lista de productos a comprar.'}</p>
                       <div className="md:col-span-3 flex justify-end gap-gutter-sm">
                         <button type="button" onClick={closeProductForm} className="px-gutter-lg py-gutter-sm rounded border border-outline-variant font-label text-label-lg">Cancelar</button>
                         <button type="submit" className="px-gutter-lg py-gutter-sm rounded bg-success text-on-success font-label text-label-lg">{editingProductId ? 'Guardar cambios' : 'Guardar producto'}</button>
@@ -3594,7 +3946,7 @@ export default function App() {
                       <div className="flex items-start justify-between gap-gutter-sm">
                         <div>
                           <h3 className="font-title text-title-lg text-on-surface">Acciones</h3>
-                          <p className="font-body text-body-md text-on-surface-variant">{p.name}</p>
+                          <p className="font-body text-body-md text-on-surface-variant">{productTitle(p)}</p>
                         </div>
                         <button type="button" onClick={() => setActionProductId(null)} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
                           <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
@@ -3626,7 +3978,7 @@ export default function App() {
               {adjustProductId && (() => { const p = products.find(x=>x.id===adjustProductId); if(!p) return null; const qty = Number(adjustQty||0); const next = adjustType==='aumentar' ? p.stock + qty : adjustType==='disminuir' ? p.stock - qty : qty; return (
                 <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true">
                   <div className="w-full max-w-lg rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
-                    <h3 className="font-title text-title-lg text-on-surface">{adjustMode === 'entrada' ? 'Registrar entrada' : 'Ajustar stock'} — {p.name}</h3>
+                    <h3 className="font-title text-title-lg text-on-surface">{adjustMode === 'entrada' ? 'Registrar entrada' : 'Ajustar stock'} — {productTitle(p)}</h3>
                     <p className="font-body text-body-md text-on-surface-variant">Stock actual: <span className="font-mono text-on-surface">{p.stock}</span></p>
                     <label className="flex flex-col gap-gutter-xs"><span className="font-label text-label-sm text-on-surface-variant">Tipo</span>
                       <select value={adjustType} onChange={(e)=>setAdjustType(e.target.value as any)} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md">
@@ -3649,109 +4001,277 @@ export default function App() {
             )
           })()}
 
-                    {showPurchaseForm && (
-            <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Nueva compra" onClick={(e)=>{ if(e.target===e.currentTarget) closePurchaseForm() }}>
-              <div className="w-full max-w-5xl max-h-[90dvh] overflow-auto rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
-                <div className="flex items-center justify-between gap-gutter-md">
-                  <div>
-                    <h3 className="font-title text-title-lg text-on-surface">Nueva compra</h3>
-                    <p className="font-body text-body-md text-on-surface-variant">Registra la compra de productos a un proveedor.</p>
-                  </div>
-                  <button type="button" onClick={closePurchaseForm} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
-                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
-                  </button>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
-                  <SuggestInput label="Proveedor*" value={purchaseForm.supplier} onChange={(v) => setPurchaseForm({ ...purchaseForm, supplier: v })} options={suppliers.map((s) => s.name)} listId="purchase-supplier-options" placeholder="Escribe o elige un proveedor" required />
-                  <Input label="Fecha de recepción*" type="date" value={purchaseForm.date} onChange={(v) => setPurchaseForm({ ...purchaseForm, date: v })} required />
-                  <label className="flex flex-col gap-gutter-xs"><span className="font-label text-label-sm text-on-surface-variant">Estado*</span>
-                    <select value={purchaseForm.status} onChange={(e) => setPurchaseForm({ ...purchaseForm, status: e.target.value as 'recibida' | 'borrador' })} className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md">
-                      <option value="recibida">Recibida</option>
-                      <option value="borrador">Borrador</option>
-                    </select>
-                  </label>
-                </div>
-                <div className="border-t border-outline-variant pt-gutter-md flex flex-col gap-gutter-sm">
-                  <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
-                    <p className="font-label text-label-md text-on-surface">Productos</p>
-                    <div className="flex flex-wrap items-center gap-gutter-sm">
-                      <button type="button" onClick={() => setPurchaseForm({ ...purchaseForm, lines: [...purchaseForm.lines, { productId: '', lookup: '', quantity: 1, unitCost: 0 }] })} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border border-outline-variant font-label text-label-md hover:bg-surface-container">
-                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
-                        <span>Agregar producto</span>
-                      </button>
-                      <button type="button" onClick={() => { setPurchaseNewProductOpen((v) => !v); setPurchaseNewProduct((p) => ({ ...p, supplier: p.supplier || purchaseForm.supplier })) }} aria-expanded={purchaseNewProductOpen} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95">
-                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">new_label</span>
-                        <span>Crear producto nuevo</span>
+          {showPurchaseForm && (() => {
+            const purchaseTotal = round2(purchaseForm.lines.reduce((sum, l) => sum + Number(l.quantity || 0) * Number(l.unitCost || 0), 0))
+            const purchaseUnits = purchaseForm.lines.reduce((sum, l) => sum + (Number(l.quantity) || 0), 0)
+            const validLines = purchaseForm.lines.filter((l) => l.productId).length
+            const updateLine = (idx: number, patch: Partial<PurchaseFormLine>) => {
+              const lines = [...purchaseForm.lines]
+              lines[idx] = { ...lines[idx], ...patch }
+              setPurchaseForm({ ...purchaseForm, lines })
+            }
+            return (
+              <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-md lg:p-gutter-lg" role="dialog" aria-modal="true" aria-label="Nueva compra" onClick={(e)=>{ if(e.target===e.currentTarget) closePurchaseForm() }}>
+                <div className="w-full max-w-5xl max-h-[92dvh] overflow-y-auto rounded-lg bg-surface-container-lowest border border-outline-variant shadow-xl flex flex-col">
+                  <div className="sticky top-0 z-10 bg-surface-container-lowest border-b border-outline-variant px-gutter-md lg:px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md rounded-t-lg">
+                    <div className="flex items-center gap-gutter-sm min-w-0">
+                      <span className="inline-flex items-center justify-center w-11 h-11 rounded-md bg-primary text-on-primary shrink-0" aria-hidden="true">
+                        <span className="material-symbols-outlined text-title-lg">local_shipping</span>
+                      </span>
+                      <div className="min-w-0">
+                        <h3 className="font-title text-title-lg text-on-surface">Nueva compra</h3>
+                        <p className="font-body text-body-sm text-on-surface-variant">Registra la compra de productos a un proveedor. <span className="font-medium text-on-surface">{validLines} producto(s)</span> · <span className="font-mono">{purchaseUnits}</span> unidad(es)</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-gutter-sm">
+                      <div className="hidden sm:flex flex-col items-end rounded-md border border-outline-variant bg-surface-container-low px-gutter-md py-gutter-xs">
+                        <span className="font-label text-label-sm text-on-surface-variant">Total</span>
+                        <span className="font-mono text-title-lg text-primary font-semibold tabular-nums">{mxn(purchaseTotal)}</span>
+                      </div>
+                      <button type="button" onClick={closePurchaseForm} className="inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
                       </button>
                     </div>
                   </div>
-                  <datalist id="purchase-products">
-                    {products.map((p) => <option key={p.id} value={p.name}>{p.barcode}</option>)}
-                  </datalist>
-                  {purchaseNewProductOpen && (
-                    <div className="p-gutter-md rounded-md border border-primary/40 bg-surface-container-low flex flex-col gap-gutter-sm">
-                      <div className="flex items-start justify-between gap-gutter-sm">
-                        <div>
-                          <p className="font-title text-title-md text-on-surface">Nuevo producto</p>
-                          <p className="font-body text-body-sm text-on-surface-variant">Se registra el producto y se agrega automáticamente a la lista de esta compra. Su existencia inicial es 0 y aumenta al recibir la compra.</p>
-                        </div>
-                        <button type="button" onClick={() => setPurchaseNewProductOpen(false)} aria-label="Cerrar formulario de nuevo producto" className="shrink-0 inline-flex items-center justify-center w-8 h-8 rounded border border-outline-variant text-on-surface hover:bg-surface-container">
-                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
-                        </button>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-4 gap-gutter-sm">
-                        <Input label="Nombre*" value={purchaseNewProduct.name} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, name: v })} required />
+
+                  <div className="p-gutter-md lg:p-gutter-lg flex flex-col gap-gutter-md">
+                    <section className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
+                      <p className="font-label text-label-md text-on-surface flex items-center gap-gutter-xs">
+                        <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">receipt_long</span>
+                        <span>Datos de la compra</span>
+                      </p>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-md">
+                        <SuggestInput label="Proveedor*" value={purchaseForm.supplier} onChange={(v) => setPurchaseForm({ ...purchaseForm, supplier: v })} options={suppliers.map((s) => s.name)} listId="purchase-supplier-options" placeholder="Escribe o elige un proveedor" required />
+                        <Input label="Fecha de recepción*" type="date" value={purchaseForm.date} onChange={(v) => setPurchaseForm({ ...purchaseForm, date: v })} required />
                         <div className="flex flex-col gap-gutter-xs">
-                          <Input label="Código de barras" value={purchaseNewProduct.barcode} onChange={handlePurchaseNewBarcodeChange} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handlePurchaseNewBarcodeChange(purchaseNewProduct.barcode) } }} />
-                          {duplicatePurchaseBarcode && <p role="status" className="font-body text-body-sm text-error">Código ya registrado en «{duplicatePurchaseBarcode.name}». Usa el producto existente o cambia el código.</p>}
+                          <span className="font-label text-label-sm text-on-surface-variant">Estado*</span>
+                          <div className="grid grid-cols-2 gap-gutter-xs" role="group" aria-label="Estado de la compra">
+                            {([['recibida', 'Recibida', 'inventory_2'], ['borrador', 'Borrador', 'edit_note']] as const).map(([value, label, icon]) => (
+                              <button
+                                key={value}
+                                type="button"
+                                aria-pressed={purchaseForm.status === value}
+                                onClick={() => setPurchaseForm({ ...purchaseForm, status: value })}
+                                className={`inline-flex items-center justify-center gap-gutter-xs py-gutter-sm px-gutter-sm rounded border font-label text-label-md transition-colors ${purchaseForm.status === value ? value === 'recibida' ? 'border-success bg-success-container text-on-success-container' : 'border-warning bg-warning-container text-on-warning-container' : 'border-outline-variant bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container'}`}
+                              >
+                                <span className="material-symbols-outlined text-title-md" aria-hidden="true">{icon}</span>
+                                <span>{label}</span>
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                        <SuggestInput label="Categoría*" value={purchaseNewProduct.category} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, category: v })} options={categories} listId="purchase-new-category-options" placeholder="Escribe o elige una categoría" required />
-                        <SuggestInput label="Marca" value={purchaseNewProduct.brand} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, brand: v })} options={brandOptions} listId="purchase-new-brand-options" placeholder={brandOptions.length > 0 ? 'Elige una marca o escribe una nueva' : 'Ej. Ruffles, Bimbo'} />
-                        <SuggestInput label="Proveedor*" value={purchaseNewProduct.supplier || purchaseForm.supplier} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, supplier: v })} options={suppliers.map((s) => s.name)} listId="purchase-new-supplier-options" placeholder="Escribe o elige un proveedor" required />
-                        <Input label="Precio venta*" type="number" value={purchaseNewProduct.salePrice} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, salePrice: v })} required />
-                        <Input label="Costo unitario*" type="number" value={purchaseNewProduct.cost} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, cost: v })} required />
-                        <Input label="Stock mínimo" type="number" value={purchaseNewProduct.minStock} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, minStock: v })} />
-                        <Select label="Unidad" value={purchaseNewProduct.unit} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, unit: v })} options={UNITS} />
                       </div>
-                      <div className="flex flex-wrap justify-end gap-gutter-sm">
-                        <button type="button" onClick={() => setPurchaseNewProductOpen(false)} className="px-gutter-md py-gutter-xs rounded border border-outline-variant font-label text-label-md">Cancelar</button>
-                        <button type="button" onClick={addNewProductToPurchase} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-success text-on-success font-label text-label-md hover:opacity-90">
-                          <span className="material-symbols-outlined text-title-md" aria-hidden="true">add_box</span>
-                          <span>Crear y agregar a la compra</span>
-                        </button>
+                    </section>
+
+                    <section className="flex flex-col gap-gutter-sm">
+                      <div className="flex flex-wrap items-start justify-between gap-gutter-sm">
+                        <div>
+                          <p className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
+                            <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">shopping_basket</span>
+                            <span>Productos de la compra</span>
+                          </p>
+                          <p className="font-body text-body-sm text-on-surface-variant">Busca por marca, nombre o código de barras. La caducidad es opcional por producto: avisamos 14 días antes y al llegar la fecha.</p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-gutter-sm">
+                          <button type="button" onClick={() => setPurchaseForm({ ...purchaseForm, lines: [...purchaseForm.lines, { productId: '', lookup: '', quantity: 1, unitCost: 0, expiryDate: '' }] })} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-label text-label-md hover:bg-surface-container">
+                            <span className="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
+                            <span>Agregar producto</span>
+                          </button>
+                          <button type="button" onClick={() => { setPurchaseNewProductOpen((v) => !v); setPurchaseNewProduct((p) => ({ ...p, supplier: p.supplier || purchaseForm.supplier })) }} aria-expanded={purchaseNewProductOpen} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95">
+                            <span className="material-symbols-outlined text-title-md" aria-hidden="true">new_label</span>
+                            <span>Crear producto nuevo</span>
+                          </button>
+                        </div>
                       </div>
+                      <datalist id="purchase-products">
+                        {products.map((p) => <option key={p.id} value={productTitle(p)}>{p.barcode ? `${p.barcode}${p.brand ? ` · ${p.brand}` : ''}` : (p.brand || p.name)}</option>)}
+                      </datalist>
+                      {purchaseNewProductOpen && (
+                        <div className="p-gutter-md rounded-md border-2 border-dashed border-primary/50 bg-primary-95/40 flex flex-col gap-gutter-sm">
+                          <div className="flex items-start justify-between gap-gutter-sm">
+                            <div>
+                              <p className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
+                                <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">new_label</span>
+                                <span>Nuevo producto</span>
+                                <span className="px-gutter-xs py-0.5 rounded-full bg-primary text-on-primary font-label text-label-sm">Se agrega a esta compra</span>
+                              </p>
+                              <p className="font-body text-body-sm text-on-surface-variant">Se registra el producto y se agrega automáticamente a la lista de esta compra. Su existencia inicial es 0 y aumenta al recibir la compra.</p>
+                            </div>
+                            <button type="button" onClick={() => setPurchaseNewProductOpen(false)} aria-label="Cerrar formulario de nuevo producto" className="shrink-0 inline-flex items-center justify-center w-8 h-8 rounded border border-outline-variant text-on-surface hover:bg-surface-container">
+                              <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-4 gap-gutter-sm">
+                            <Input label="Nombre*" value={purchaseNewProduct.name} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, name: v })} required />
+                            <div className="flex flex-col gap-gutter-xs">
+                              <Input label="Código de barras" value={purchaseNewProduct.barcode} onChange={handlePurchaseNewBarcodeChange} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handlePurchaseNewBarcodeChange(purchaseNewProduct.barcode) } }} />
+                              {duplicatePurchaseBarcode && <p role="status" className="font-body text-body-sm text-error">Código ya registrado en «{duplicatePurchaseBarcode.name}». Usa el producto existente o cambia el código.</p>}
+                            </div>
+                            <SuggestInput label="Categoría*" value={purchaseNewProduct.category} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, category: v })} options={categories} listId="purchase-new-category-options" placeholder="Escribe o elige una categoría" required />
+                            <SuggestInput label="Marca" value={purchaseNewProduct.brand} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, brand: v })} options={brandOptions} listId="purchase-new-brand-options" placeholder={brandOptions.length > 0 ? 'Elige una marca o escribe una nueva' : 'Ej. Ruffles, Bimbo'} />
+                            <SuggestInput label="Proveedor*" value={purchaseNewProduct.supplier || purchaseForm.supplier} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, supplier: v })} options={suppliers.map((s) => s.name)} listId="purchase-new-supplier-options" placeholder="Escribe o elige un proveedor" required />
+                            <Input label="Precio venta*" type="number" value={purchaseNewProduct.salePrice} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, salePrice: v })} required />
+                            <Input label="Costo unitario*" type="number" value={purchaseNewProduct.cost} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, cost: v })} required />
+                            <Input label="Stock mínimo" type="number" value={purchaseNewProduct.minStock} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, minStock: v })} />
+                            <Select label="Unidad" value={purchaseNewProduct.unit} onChange={(v) => setPurchaseNewProduct({ ...purchaseNewProduct, unit: v })} options={UNITS} />
+                          </div>
+                          <div className="flex flex-wrap justify-end gap-gutter-sm">
+                            <button type="button" onClick={() => setPurchaseNewProductOpen(false)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-label text-label-md">Cancelar</button>
+                            <button type="button" onClick={addNewProductToPurchase} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success text-on-success font-label text-label-md hover:opacity-90">
+                              <span className="material-symbols-outlined text-title-md" aria-hidden="true">add_box</span>
+                              <span>Crear y agregar a la compra</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {purchaseForm.lines.length === 0 && (
+                        <div className="rounded-md border border-dashed border-outline-variant bg-surface-container-low p-gutter-lg text-center font-body text-body-md text-on-surface-variant">
+                          Sin productos en la compra. Usa “Agregar producto” o “Crear producto nuevo”.
+                        </div>
+                      )}
+                      {purchaseForm.lines.map((line, idx) => {
+                        const prod = products.find((p) => p.id === line.productId)
+                        const lineSubtotal = Number(line.quantity || 0) * Number(line.unitCost || 0)
+                        return (
+                          <article key={idx} className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-sm flex flex-col gap-gutter-sm">
+                            <div className="flex flex-wrap items-center justify-between gap-gutter-xs">
+                              <div className="flex flex-wrap items-center gap-gutter-xs min-w-0">
+                                <span className="px-gutter-sm py-0.5 rounded-full bg-surface-container-high text-on-surface-variant font-label text-label-sm">Producto {idx + 1}</span>
+                                {prod ? (
+                                  <span className="font-label text-label-md text-success inline-flex items-center gap-gutter-xs min-w-0">
+                                    <span className="material-symbols-outlined text-title-md" aria-hidden="true">check_circle</span>
+                                    <span className="truncate">Seleccionado: {productTitle(prod)}</span>
+                                    <span className="font-mono text-label-sm text-on-surface-variant">{prod.barcode || 'sin código'}</span>
+                                  </span>
+                                ) : line.lookup.trim() !== '' ? (
+                                  <span className="font-label text-label-sm text-warning">Sin coincidencia: usa “Crear producto nuevo” para registrarlo.</span>
+                                ) : (
+                                  <span className="font-label text-label-sm text-on-surface-variant">Elige un producto o escanea su código</span>
+                                )}
+                              </div>
+                              <button type="button" onClick={() => { const lines = purchaseForm.lines.filter((_, i) => i !== idx); setPurchaseForm({ ...purchaseForm, lines }) }} aria-label={`Quitar producto ${idx + 1}`} title="Quitar" className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-error/40 text-error font-label text-label-sm hover:bg-error-container">
+                                <span className="material-symbols-outlined text-label-lg" aria-hidden="true">delete</span>
+                                <span>Quitar</span>
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-gutter-sm items-start">
+                              <label className="lg:col-span-4 flex flex-col gap-gutter-xs">
+                                <span className="font-label text-label-sm text-on-surface-variant">Producto (marca, nombre o código de barras)*</span>
+                                <input list="purchase-products" value={line.lookup} onChange={(e) => updatePurchaseProduct(idx, e.target.value)} placeholder="Escribe marca, nombre o código de barras" className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+                              </label>
+                              <div className="lg:col-span-2"><Input label="Cantidad*" type="number" value={String(line.quantity)} onChange={(v) => updateLine(idx, { quantity: Number(v) })} required /></div>
+                              <div className="lg:col-span-2"><Input label="Costo unitario*" type="number" value={String(line.unitCost)} onChange={(v) => updateLine(idx, { unitCost: Number(v) })} required /></div>
+                              <label className="lg:col-span-2 flex flex-col gap-gutter-xs">
+                                <span className="font-label text-label-sm text-on-surface-variant">Fecha de caducidad</span>
+                                <input type="date" value={line.expiryDate} onChange={(e) => updateLine(idx, { expiryDate: e.target.value })} title="Opcional. Si la indicas, GarPoz avisa 14 días antes y al llegar la fecha." className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-mono text-mono-sm text-on-surface" />
+                              </label>
+                              <div className="lg:col-span-2 flex flex-col gap-gutter-xs">
+                                <span className="font-label text-label-sm text-on-surface-variant">Subtotal</span>
+                                <span className="py-gutter-sm font-mono text-mono-md font-medium text-on-surface tabular-nums">{mxn(lineSubtotal)}</span>
+                              </div>
+                            </div>
+                          </article>
+                        )
+                      })}
+                    </section>
+                  </div>
+
+                  <div className="sticky bottom-0 bg-surface-container-low border-t border-outline-variant px-gutter-md lg:px-gutter-lg py-gutter-md rounded-b-lg flex flex-wrap items-center justify-between gap-gutter-sm">
+                    <div>
+                      <p className="font-label text-label-sm text-on-surface-variant">Total de la compra</p>
+                      <p className="font-title text-title-lg text-on-surface tabular-nums">{mxn(purchaseTotal)}</p>
                     </div>
-                  )}
-                  {purchaseForm.lines.length === 0 && <p className="font-body text-body-md text-on-surface-variant">Sin productos en la compra. Usa “Agregar producto” o “Crear producto nuevo”.</p>}
-                  {purchaseForm.lines.map((line, idx) => {
-                    const prod = products.find(p=>p.id===line.productId)
-                    return (
-                      <div key={idx} className="grid grid-cols-1 md:grid-cols-12 gap-gutter-sm items-end p-gutter-sm rounded border border-outline-variant bg-surface-container-low">
-                        <label className="md:col-span-4 flex flex-col gap-gutter-xs"><span className="font-label text-label-sm text-on-surface-variant">Producto (nombre o código de barras)*</span>
-                          <input list="purchase-products" value={line.lookup} onChange={(e)=>updatePurchaseProduct(idx, e.target.value)} placeholder="Escribe nombre o código de barras" className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md" />
-                          {prod && <span className="font-label text-label-sm text-success">Seleccionado: {prod.name}</span>}
-                          {!prod && line.lookup.trim() !== '' && <span className="font-label text-label-sm text-warning">Sin coincidencia: usa “Crear producto nuevo” para registrarlo.</span>}
-                        </label>
-                        <div className="md:col-span-2 flex flex-col gap-gutter-xs"><span className="font-label text-label-sm text-on-surface-variant">Código</span><div className="py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-mono text-mono-sm text-on-surface-variant min-h-[38px]">{prod ? (prod.barcode || '—') : '—'}</div></div>
-                        <div className="md:col-span-2"><Input label="Cantidad*" type="number" value={String(line.quantity)} onChange={(v) => { const lines = [...purchaseForm.lines]; lines[idx] = { ...lines[idx], quantity: Number(v) }; setPurchaseForm({ ...purchaseForm, lines }) }} required /></div>
-                        <div className="md:col-span-2"><Input label="Costo unitario*" type="number" value={String(line.unitCost)} onChange={(v) => { const lines = [...purchaseForm.lines]; lines[idx] = { ...lines[idx], unitCost: Number(v) }; setPurchaseForm({ ...purchaseForm, lines }) }} required /></div>
-                        <div className="md:col-span-1 font-mono text-mono-sm text-on-surface py-gutter-sm">{mxn(Number(line.quantity)*Number(line.unitCost))}</div>
-                        <div className="md:col-span-1"><button type="button" onClick={()=>{ const lines = purchaseForm.lines.filter((_,i)=>i!==idx); setPurchaseForm({ ...purchaseForm, lines }) }} className="px-gutter-sm py-gutter-sm rounded border border-outline-variant text-error font-label text-label-sm">Quitar</button></div>
-                      </div>
-                    )
-                  })}
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-gutter-sm border-t border-outline-variant pt-gutter-md">
-                  <p className="font-title text-title-md text-on-surface">Total: {mxn(purchaseForm.lines.reduce((s2, l) => s2 + Number(l.quantity) * Number(l.unitCost), 0))}</p>
-                  <div className="flex items-center gap-gutter-sm">
-                    <button type="button" onClick={closePurchaseForm} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cancelar</button>
-                    <button type="button" onClick={()=>submitPurchase('borrador')} className="px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md">Guardar borrador</button>
-                    <button type="button" onClick={()=>submitPurchase('recibida')} className="px-gutter-lg py-gutter-sm rounded bg-success text-on-success font-label text-label-lg">Recibir compra</button>
+                    <div className="flex flex-wrap items-center gap-gutter-sm">
+                      <button type="button" onClick={closePurchaseForm} className="px-gutter-md py-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-label text-label-md">Cancelar</button>
+                      <button type="button" onClick={() => submitPurchase('borrador')} className="px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95">Guardar borrador</button>
+                      <button type="button" onClick={() => submitPurchase('recibida')} className="inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-success text-on-success font-label text-label-lg hover:opacity-90">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">inventory_2</span>
+                        <span>Recibir compra</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          )}
+            )
+          })()}
+
+          {selectedAlert && (() => {
+            const product = selectedAlert.productId ? products.find((p) => p.id === selectedAlert.productId) : null
+            const isExpiry = selectedAlert.level === 'Caducado' || selectedAlert.level === 'Por caducar'
+            const isStock = selectedAlert.level === 'Agotado' || selectedAlert.level === 'Bajo stock'
+            const daysLeft = selectedAlert.daysLeft ?? (selectedAlert.date ? daysUntil(selectedAlert.date, TODAY) : null)
+            return (
+              <div className="fixed inset-0 z-[60] bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label="Detalle de alerta" onClick={(e) => { if (e.target === e.currentTarget) setSelectedAlert(null) }}>
+                <div className="w-full max-w-lg max-h-[90dvh] overflow-y-auto rounded-md bg-surface-container-lowest border border-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+                  <div className="flex items-start justify-between gap-gutter-sm">
+                    <div className="flex flex-col items-start gap-gutter-xs min-w-0">
+                      <span className={`inline-flex px-gutter-sm py-gutter-xs rounded-full font-label text-label-sm ${alertLevelPill(selectedAlert.level)}`}>{selectedAlert.level}</span>
+                      <h3 className="font-title text-title-lg text-on-surface break-words">{product ? productTitle(product) : selectedAlert.text}</h3>
+                    </div>
+                    <button type="button" onClick={() => setSelectedAlert(null)} className="shrink-0 inline-flex items-center justify-center w-10 h-10 rounded border border-outline-variant text-on-surface hover:bg-surface-container" aria-label="Cerrar">
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">close</span>
+                    </button>
+                  </div>
+                  <p className="font-body text-body-md text-on-surface-variant">{selectedAlert.detail || selectedAlert.text}</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm">
+                    {product && (
+                      <>
+                        <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-low">
+                          <p className="font-label text-label-sm text-on-surface-variant">Producto</p>
+                          <p className="font-body text-body-md text-on-surface">{productTitle(product)}</p>
+                        </div>
+                        <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-low">
+                          <p className="font-label text-label-sm text-on-surface-variant">Proveedor</p>
+                          <p className="font-body text-body-md text-on-surface">{product.supplier || 'Sin proveedor'}</p>
+                        </div>
+                        <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-low">
+                          <p className="font-label text-label-sm text-on-surface-variant">Existencias</p>
+                          <p className="font-mono text-mono-md text-on-surface">{product.stock} / mín. {product.minStock} {product.unit}</p>
+                        </div>
+                        <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-low">
+                          <p className="font-label text-label-sm text-on-surface-variant">Prioridad de compra</p>
+                          <p className="font-body text-body-md text-on-surface">{priorityLabel(product.priority)}</p>
+                        </div>
+                      </>
+                    )}
+                    {selectedAlert.date && (
+                      <div className="p-gutter-sm rounded border border-outline-variant bg-surface-container-low sm:col-span-2">
+                        <p className="font-label text-label-sm text-on-surface-variant">Fecha de caducidad</p>
+                        <p className="font-mono text-mono-md text-on-surface">
+                          {selectedAlert.date}
+                          {daysLeft !== null && (daysLeft <= 0 ? ` · caducó ${daysLeft === 0 ? 'hoy' : `hace ${Math.abs(daysLeft)} día(s)`}` : ` · faltan ${daysLeft} día(s)`)}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                  {isExpiry && (
+                    <p className="p-gutter-sm rounded border border-warning bg-warning-container text-on-warning-container font-body text-body-sm">
+                      Revisa si el producto se caducó o si no se ha vendido. Puedes devolverlo o usarlo en un combo de salida.
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center justify-end gap-gutter-sm">
+                    <button type="button" onClick={() => setSelectedAlert(null)} className="px-gutter-md py-gutter-sm rounded border border-outline-variant font-label text-label-md">Cerrar</button>
+                    <button type="button" onClick={() => { setSelectedAlert(null); setActive('productos'); setInvTab('productos'); setInvCategory('todas'); setInvStatus('todos'); setInvQuery(product ? productTitle(product) : '') }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded border border-primary text-primary font-label text-label-md hover:bg-primary-95">
+                      <span className="material-symbols-outlined text-title-md" aria-hidden="true">inventory_2</span>
+                      <span>Ver en Inventario</span>
+                    </button>
+                    {isStock && product && (
+                      <button type="button" onClick={() => { setSelectedAlert(null); openPurchaseForProduct(product) }} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">local_shipping</span>
+                        <span>Registrar compra</span>
+                      </button>
+                    )}
+                    {isExpiry && product && product.stock > 0 && (
+                      <button type="button" onClick={() => openComboForAlertProduct(selectedAlert)} className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-success text-on-success font-label text-label-md hover:opacity-90">
+                        <span className="material-symbols-outlined text-title-md" aria-hidden="true">redeem</span>
+                        <span>Usar en combo de salida</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )
+          })()}
 
           {showSupplierForm && (
             <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-sm flex items-center justify-center p-gutter-lg" role="dialog" aria-modal="true" aria-label={editingSupplierId ? 'Editar proveedor' : 'Nuevo proveedor'} onClick={(e)=>{ if(e.target===e.currentTarget) { setShowSupplierForm(false); setEditingSupplierId(null) } }}>
@@ -4252,7 +4772,7 @@ export default function App() {
               </article>
 
               {/* Catálogos */}
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-gutter-md">
+              <div className="grid grid-cols-1 xl:grid-cols-3 gap-gutter-md">
                 <article className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
                   <div>
                     <h3 className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
@@ -4293,6 +4813,49 @@ export default function App() {
                       )
                     })}
                     {categories.length === 0 && <li className="px-gutter-sm py-gutter-md text-center font-body text-body-sm text-on-surface-variant">Sin categorías registradas.</li>}
+                  </ul>
+                </article>
+
+                <article className="rounded-md border border-outline-variant bg-surface-container-low p-gutter-md flex flex-col gap-gutter-sm">
+                  <div>
+                    <h3 className="font-title text-title-md text-on-surface flex items-center gap-gutter-xs">
+                      <span className="material-symbols-outlined text-title-md text-primary" aria-hidden="true">sell</span>
+                      <span>Marcas</span>
+                    </h3>
+                    <p className="font-body text-body-sm text-on-surface-variant">Agrega, renombra o elimina marcas. Al renombrar, los productos se actualizan. Las marcas repetidas se muestran una sola vez.</p>
+                  </div>
+                  <div className="flex gap-gutter-sm">
+                    <input value={newBrand} onChange={(e) => setNewBrand(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addBrand() } }} placeholder="Nueva marca" className="flex-1 min-w-0 py-gutter-sm px-gutter-sm rounded border border-outline-variant bg-surface-container-lowest font-body text-body-md text-on-surface" />
+                    <button type="button" onClick={addBrand} className="shrink-0 px-gutter-md py-gutter-sm rounded bg-primary text-on-primary font-label text-label-md">Agregar</button>
+                  </div>
+                  <ul className="flex flex-col divide-y divide-outline-variant rounded border border-outline-variant bg-surface-container-lowest max-h-80 overflow-y-auto">
+                    {brands.map((brand) => {
+                      const count = products.filter((p) => p.brand && brandKey(p.brand) === brandKey(brand)).length
+                      const editing = editingBrand === brand
+                      return (
+                        <li key={brand} className="flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs">
+                          {editing ? (
+                            <>
+                              <input value={editBrandValue} onChange={(e) => setEditBrandValue(e.target.value)} autoFocus onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); saveBrandEdit() } else if (e.key === 'Escape') { setEditingBrand(null); setEditBrandValue('') } }} aria-label={`Nuevo nombre para ${brand}`} className="flex-1 min-w-0 py-gutter-xs px-gutter-sm rounded border border-primary bg-surface-container-lowest font-body text-body-md text-on-surface" />
+                              <button type="button" onClick={saveBrandEdit} className="shrink-0 px-gutter-sm py-gutter-xs rounded bg-primary text-on-primary font-label text-label-sm">Guardar</button>
+                              <button type="button" onClick={() => { setEditingBrand(null); setEditBrandValue('') }} className="shrink-0 px-gutter-sm py-gutter-xs rounded border border-outline-variant font-label text-label-sm">Cancelar</button>
+                            </>
+                          ) : (
+                            <>
+                              <span className="flex-1 min-w-0 font-body text-body-md text-on-surface truncate">{brand}</span>
+                              <span className="shrink-0 px-gutter-sm font-label text-label-sm text-on-surface-variant">{count} prod.</span>
+                              <button type="button" onClick={() => startEditBrand(brand)} aria-label={`Editar marca ${brand}`} title="Renombrar" className="shrink-0 inline-flex items-center justify-center w-8 h-8 rounded border border-outline-variant text-on-surface hover:bg-surface-container">
+                                <span className="material-symbols-outlined text-title-md" aria-hidden="true">edit</span>
+                              </button>
+                              <button type="button" onClick={() => deleteBrand(brand)} aria-label={`Eliminar marca ${brand}`} title={count > 0 ? 'No se puede eliminar mientras tenga productos' : 'Eliminar'} className="shrink-0 inline-flex items-center justify-center w-8 h-8 rounded border border-outline-variant text-error hover:bg-error-container">
+                                <span className="material-symbols-outlined text-title-md" aria-hidden="true">delete</span>
+                              </button>
+                            </>
+                          )}
+                        </li>
+                      )
+                    })}
+                    {brands.length === 0 && <li className="px-gutter-sm py-gutter-md text-center font-body text-body-sm text-on-surface-variant">Sin marcas registradas.</li>}
                   </ul>
                 </article>
 
@@ -4569,7 +5132,7 @@ export default function App() {
                   )}
                   <p className="font-body text-body-sm text-on-surface-variant">Antes de reemplazar los datos se guarda otro respaldo automático del estado actual. Si el equipo está conectado a la base compartida, la restauración también reemplaza la copia en la nube.</p>
                 </div>
-                <p className="font-body text-body-sm text-on-surface-variant">El respaldo incluye productos, ventas, compras, cortes, movimientos, personas, combos, proveedores, categorías, impresora y formatos de ticket.</p>
+                <p className="font-body text-body-sm text-on-surface-variant">El respaldo incluye productos, ventas, compras, cortes, movimientos, personas, combos, proveedores, categorías, marcas, impresora y formatos de ticket.</p>
               </article>
             </section>
             )
@@ -4658,7 +5221,7 @@ export default function App() {
                         </div>
                         {c.description && <p className="font-body text-body-sm text-on-surface-variant">{c.description}</p>}
                         <ul className="flex flex-col gap-gutter-xs">
-                          {c.products.map((pn) => { const p = products.find((x)=>x.name===pn); return <li key={pn} className="flex items-center justify-between gap-gutter-xs font-body text-body-sm text-on-surface-variant"><span className="flex items-center gap-gutter-xs min-w-0"><span className="material-symbols-outlined text-body-md text-primary" aria-hidden="true">check_circle</span><span className="truncate">{pn}</span></span><span className="font-mono text-mono-sm tabular-nums shrink-0">{p ? mxn(p.salePrice) : '—'}</span></li> })}
+                          {c.products.map((pn) => { const p = products.find((x)=>x.name===pn); return <li key={pn} className="flex items-center justify-between gap-gutter-xs font-body text-body-sm text-on-surface-variant"><span className="flex items-center gap-gutter-xs min-w-0"><span className="material-symbols-outlined text-body-md text-primary" aria-hidden="true">check_circle</span><span className="truncate">{p ? productTitle(p) : pn}</span></span><span className="font-mono text-mono-sm tabular-nums shrink-0">{p ? mxn(p.salePrice) : '—'}</span></li> })}
                         </ul>
                         <div className="border-t border-outline-variant pt-gutter-sm flex flex-col gap-gutter-xs">
                           <div className="flex items-center justify-between"><span className="font-body text-body-sm text-on-surface-variant">Precio normal</span><span className="font-mono text-mono-sm text-on-surface-variant line-through tabular-nums">{mxn(normal)}</span></div>
@@ -4703,7 +5266,7 @@ export default function App() {
                                 <tbody>
                                   {low5.map(({ product: p, units }) => (
                                     <tr key={p.id} className="border-b border-outline-variant/60 last:border-b-0">
-                                      <td className="py-gutter-xs pr-gutter-sm font-body text-body-sm text-on-surface">{p.name}</td>
+                                      <td className="py-gutter-xs pr-gutter-sm font-body text-body-sm text-on-surface">{productTitle(p)}</td>
                                       <td className="py-gutter-xs pr-gutter-sm font-mono text-mono-sm text-on-surface-variant tabular-nums">{units}</td>
                                       <td className="py-gutter-xs pr-gutter-sm font-mono text-mono-sm text-on-surface-variant tabular-nums">{p.stock}</td>
                                       <td className="py-gutter-xs pr-gutter-sm font-mono text-mono-sm text-on-surface-variant tabular-nums">{mxn(p.cost)}</td>
@@ -4712,7 +5275,7 @@ export default function App() {
                                 </tbody>
                               </table>
                             </div>
-                            {recommended.length > 0 && <p className="font-body text-body-sm text-on-surface-variant">Sugerencia: <span className="text-on-surface font-medium">{recommended.map((p)=>p.name).join(' + ')}</span> · precio sugerido {mxn(suggestComboPrice(recommended))}.</p>}
+                            {recommended.length > 0 && <p className="font-body text-body-sm text-on-surface-variant">Sugerencia: <span className="text-on-surface font-medium">{recommended.map(productTitle).join(' + ')}</span> · precio sugerido {mxn(suggestComboPrice(recommended))}.</p>}
                           </div>
 
                           <div className="flex flex-col gap-gutter-xs">
@@ -4725,7 +5288,7 @@ export default function App() {
                                   <label key={p.id} className={`flex items-start gap-gutter-xs p-gutter-xs rounded border cursor-pointer ${checked ? 'border-primary bg-primary-95' : 'border-outline-variant bg-surface-container-low'}`}>
                                     <input type="checkbox" checked={checked} onChange={() => toggleComboProduct(p.id)} className="mt-1" />
                                     <span className="min-w-0">
-                                      <span className="block font-body text-body-sm text-on-surface">{p.name}</span>
+                                      <span className="block font-body text-body-sm text-on-surface">{productTitle(p)}</span>
                                       <span className="block font-label text-label-sm text-on-surface-variant">Venta {mxn(p.salePrice)} · Compra {mxn(p.cost)} · Vendidos {sold}</span>
                                     </span>
                                   </label>
@@ -4803,7 +5366,7 @@ export default function App() {
             const unitsByProduct = unitsSoldByProduct(repSales, products)
             const topProducts = products.map((p) => {
               const units = unitsByProduct[p.id] || 0
-              return { id: p.id, name: p.name, units, revenue: round2(units * p.salePrice) }
+              return { id: p.id, name: productTitle(p), units, revenue: round2(units * p.salePrice) }
             }).filter((x) => x.units > 0).sort((a, b) => b.revenue - a.revenue || b.units - a.units).slice(0, 5)
             const reportDayDates = (() => {
               if (reportRange === 'semana') return daysBetween(reportWeekStart, weekEnd)
@@ -5223,7 +5786,7 @@ export default function App() {
                           <tbody className="divide-y divide-outline-variant">
                             {s.lines && s.lines.length > 0 ? s.lines.map((l, i) => (
                               <tr key={`${l.productId}-${i}`}>
-                                <td className="px-gutter-sm py-gutter-xs font-body text-body-sm text-on-surface">{l.name}</td>
+                                <td className="px-gutter-sm py-gutter-xs font-body text-body-sm text-on-surface">{productTitle({ brand: products.find((p) => p.id === l.productId)?.brand, name: l.name })}</td>
                                 <td className="px-gutter-sm py-gutter-xs font-mono text-mono-sm">{l.quantity}</td>
                                 <td className="px-gutter-sm py-gutter-xs font-mono text-mono-sm">{mxn(l.price)}</td>
                                 <td className="px-gutter-sm py-gutter-xs font-mono text-mono-sm text-on-surface">{mxn(l.total)}</td>

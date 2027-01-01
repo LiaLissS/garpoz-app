@@ -11,6 +11,7 @@ import type {
   TicketTemplate,
 } from '../types'
 import { normalizeProductUnit } from '../lib/units'
+import { isValidDateOnly, normalizeBrandCatalog } from '../lib/brands'
 
 /**
  * Base de datos de producción de GarPoz (IndexedDB).
@@ -23,8 +24,8 @@ import { normalizeProductUnit } from '../lib/units'
  * 4. Los datos de producción inician vacíos (sin productos, ventas, compras ni cortes de prueba).
  */
 export const DB_NAME = 'garpoz_production'
-export const DB_VERSION = 1
-export const SCHEMA_VERSION = 1
+export const DB_VERSION = 2
+export const SCHEMA_VERSION = 2
 export const BACKUP_FORMAT = 'garpoz-backup-v1'
 
 const COLLECTION_STORES = [
@@ -37,10 +38,14 @@ const COLLECTION_STORES = [
   'combos',
   'suppliers',
   'categories',
+  'brands',
 ] as const
 
 type CollectionStore = (typeof COLLECTION_STORES)[number]
 type StoreName = CollectionStore | 'meta'
+
+/** Colecciones que se guardan como filas { name } (un string por registro). */
+const NAME_STORES: ReadonlySet<CollectionStore> = new Set(['categories', 'brands'])
 
 const STORE_KEY_PATHS: Record<StoreName, string> = {
   products: 'id',
@@ -52,6 +57,7 @@ const STORE_KEY_PATHS: Record<StoreName, string> = {
   combos: 'id',
   suppliers: 'id',
   categories: 'name',
+  brands: 'name',
   meta: 'key',
 }
 
@@ -67,6 +73,7 @@ export type CollectionMap = {
   combos: Combo[]
   suppliers: Supplier[]
   categories: string[]
+  brands: string[]
 }
 
 /** Borrador de la venta en curso (diario de escritura para recuperar tras un corte de luz o cierre inesperado). */
@@ -123,6 +130,7 @@ const LEGACY_KEYS = {
   settings: 'garpoz.printer.v1',
   categories: 'garpoz.categories.v1',
   suppliers: 'garpoz.suppliers.v1',
+  brands: 'garpoz.brands.v1',
   products: 'garpoz.products.v1',
   combos: 'garpoz.combos.v1',
   ticketTemplates: 'garpoz.ticketTemplates.v1',
@@ -141,6 +149,44 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 let dbPromise: Promise<IDBDatabase> | null = null
 
+/**
+ * Migración v1 → v2: junta todas las marcas repetidas en una sola (comparación sin
+ * mayúsculas/minúsculas), actualiza la marca de cada producto y llena el catálogo `brands`.
+ * Corre dentro de la transacción de actualización de versión de IndexedDB.
+ */
+function migrateBrandsInUpgrade(tx: IDBTransaction): void {
+  try {
+    const productStore = tx.objectStore('products')
+    const brandStore = tx.objectStore('brands')
+    const productsReq = productStore.getAll()
+    const brandsReq = brandStore.getAll()
+    let products: Product[] | null = null
+    let brandRows: { name?: string }[] | null = null
+    let applied = false
+    const apply = () => {
+      if (applied || !products || !brandRows) return
+      applied = true
+      const names = brandRows.map((row) => row?.name).filter((name): name is string => typeof name === 'string')
+      const normalized = normalizeBrandCatalog(products, names)
+      normalized.products.forEach((product, index) => {
+        if (product !== products![index]) productStore.put(product)
+      })
+      brandStore.clear()
+      for (const name of normalized.brands) brandStore.put({ name })
+    }
+    productsReq.onsuccess = () => {
+      products = (productsReq.result || []) as Product[]
+      apply()
+    }
+    brandsReq.onsuccess = () => {
+      brandRows = (brandsReq.result || []) as { name?: string }[]
+      apply()
+    }
+  } catch {
+    // Si la migración no se puede ejecutar, loadDatabase normaliza al leer y no se pierde nada.
+  }
+}
+
 export function openDatabase(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise
   dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
@@ -149,7 +195,7 @@ export function openDatabase(): Promise<IDBDatabase> {
       return
     }
     const request = indexedDB.open(DB_NAME, DB_VERSION)
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const db = request.result
       // IMPORTANTE: aquí solo se crean almacenes que falten. Nunca limpiar datos existentes.
       for (const storeName of ALL_STORES) {
@@ -157,7 +203,12 @@ export function openDatabase(): Promise<IDBDatabase> {
           db.createObjectStore(storeName, { keyPath: STORE_KEY_PATHS[storeName] })
         }
       }
-      // Migraciones futuras de datos: agregar aquí cuando DB_VERSION > 1.
+      const oldVersion = (event as IDBVersionChangeEvent).oldVersion || 0
+      const tx = request.transaction
+      // v2: catálogo de marcas único (sin repetidas por mayúsculas/minúsculas) y marcas
+      // canónicas en los productos existentes.
+      if (oldVersion < 2 && tx) migrateBrandsInUpgrade(tx)
+      // Migraciones futuras de datos: agregar aquí cuando DB_VERSION > 2.
     }
     request.onsuccess = () => {
       const db = request.result
@@ -251,6 +302,10 @@ async function migrateLegacyLocalStorage(db: IDBDatabase): Promise<void> {
     ? rawCategories.filter((c): c is string => typeof c === 'string' && c.trim() !== '' && !MOCK_CATEGORIES.has(c))
     : []
   const legacySuppliers = migratingSuppliers(readLegacy<unknown>(LEGACY_KEYS.suppliers))
+  const rawLegacyBrands = readLegacy<unknown>(LEGACY_KEYS.brands)
+  const legacyBrands = Array.isArray(rawLegacyBrands)
+    ? rawLegacyBrands.filter((b): b is string => typeof b === 'string' && b.trim() !== '')
+    : []
   const legacyPrinter = readLegacy<Partial<PrinterSettings>>(LEGACY_KEYS.settings)
   const legacyTemplates = migratingTemplates(readLegacy<unknown>(LEGACY_KEYS.ticketTemplates))
 
@@ -270,10 +325,13 @@ async function migrateLegacyLocalStorage(db: IDBDatabase): Promise<void> {
     }
   }
   const suppliers = Array.from(suppliersByName.values())
+  const normalizedBrands = normalizeBrandCatalog(legacyProducts, legacyBrands)
+  const brands = normalizedBrands.brands
+  legacyProducts.splice(0, legacyProducts.length, ...normalizedBrands.products)
 
   if (
     legacyProducts.length === 0 && legacyCombos.length === 0 && categories.length === 0 &&
-    suppliers.length === 0 && !isRecord(legacyPrinter) && legacyTemplates.length === 0
+    suppliers.length === 0 && brands.length === 0 && !isRecord(legacyPrinter) && legacyTemplates.length === 0
   ) return
 
   await new Promise<void>((resolve) => {
@@ -282,6 +340,7 @@ async function migrateLegacyLocalStorage(db: IDBDatabase): Promise<void> {
     for (const product of legacyProducts) put('products', product)
     for (const combo of legacyCombos) put('combos', combo)
     for (const category of categories) put('categories', { name: category })
+    for (const brand of brands) put('brands', { name: brand })
     for (const supplier of suppliers) put('suppliers', supplier)
     if (isRecord(legacyPrinter)) put('meta', { key: 'printer', value: legacyPrinter })
     if (legacyTemplates.length > 0) put('meta', { key: 'ticketTemplates', value: legacyTemplates })
@@ -346,7 +405,7 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     await saveMetaValue('initializedAt', initializedAt)
     await saveMetaValue('schemaVersion', SCHEMA_VERSION)
   }
-  const [products, sales, purchases, cuts, activity, persons, combos, suppliers, categoryRows, printer, ticketTemplates, printerDeviceName, posDraftRaw, autoBackupAt] = await Promise.all([
+  const [rawProducts, sales, purchases, cuts, activity, persons, combos, suppliers, categoryRows, brandRows, printer, ticketTemplates, printerDeviceName, posDraftRaw, autoBackupAt] = await Promise.all([
     getAllFromStore<Product>(db, 'products'),
     getAllFromStore<Sale>(db, 'sales'),
     getAllFromStore<Purchase>(db, 'purchases'),
@@ -356,15 +415,36 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     getAllFromStore<Combo>(db, 'combos'),
     getAllFromStore<Supplier>(db, 'suppliers'),
     getAllFromStore<{ name: string }>(db, 'categories'),
+    getAllFromStore<{ name: string }>(db, 'brands'),
     getMetaValue<PrinterSettings>(db, 'printer'),
     getMetaValue<TicketTemplate[]>(db, 'ticketTemplates'),
     getMetaValue<string>(db, 'printerDeviceName'),
     getMetaValue<unknown>(db, 'posDraft'),
     getMetaValue<string>(db, 'autoBackupAt'),
   ])
+  // Normaliza unidades heredadas ("grm" → "g", "mil" → "ml") sin alterar el resto del producto.
+  const unitProducts = rawProducts.map((p) => ({ ...p, unit: normalizeProductUnit(p.unit) }))
+  const storedBrands = brandRows.map((row) => row?.name).filter((name): name is string => typeof name === 'string' && name !== '')
+  // Une marcas repetidas (sin distinguir mayúsculas) y deja los productos con la grafía canónica.
+  const normalizedBrands = normalizeBrandCatalog(unitProducts, storedBrands)
+  // Si la normalización cambió algo (marcas repetidas, grafía o unidades heredadas), se guarda
+  // en la base para que las marcas repetidas queden realmente unificadas en el almacenamiento.
+  const productsChanged = normalizedBrands.products.some((product, index) =>
+    product !== unitProducts[index] || product.unit !== rawProducts[index]?.unit)
+  const brandsChanged = normalizedBrands.brands.length !== storedBrands.length ||
+    normalizedBrands.brands.some((name, index) => name !== storedBrands[index])
+  if (productsChanged || brandsChanged) {
+    try {
+      await saveCollectionsAtomic({
+        ...(productsChanged ? { products: normalizedBrands.products } : {}),
+        ...(brandsChanged ? { brands: normalizedBrands.brands } : {}),
+      })
+    } catch {
+      // Si no se puede escribir ahora, la app sigue con los datos normalizados en memoria.
+    }
+  }
   return {
-    // Normaliza unidades heredadas ("grm" → "g", "mil" → "ml") sin alterar el resto del producto.
-    products: products.map((p) => ({ ...p, unit: normalizeProductUnit(p.unit) })),
+    products: normalizedBrands.products,
     sales,
     purchases,
     cuts,
@@ -373,6 +453,7 @@ export async function loadDatabase(): Promise<DatabaseSnapshot> {
     combos,
     suppliers,
     categories: categoryRows.map((row) => row?.name).filter((name): name is string => typeof name === 'string' && name !== ''),
+    brands: normalizedBrands.brands,
     meta: {
       printer: isRecord(printer) ? (printer as PrinterSettings) : null,
       ticketTemplates: migratingTemplates(ticketTemplates),
@@ -461,7 +542,7 @@ export function saveCollectionsAtomic(
         const store = tx.objectStore(storeName)
         store.clear()
         const items = changes[storeName] as unknown[]
-        if (storeName === 'categories') {
+        if (NAME_STORES.has(storeName)) {
           for (const name of items as string[]) store.put({ name })
         } else {
           for (const item of items) store.put(item)
@@ -544,7 +625,7 @@ export function saveCollection<K extends CollectionStore>(storeName: K, items: C
     try {
       const store = tx.objectStore(storeName)
       store.clear()
-      if (storeName === 'categories') {
+      if (NAME_STORES.has(storeName)) {
         for (const item of items as string[]) store.put({ name: item })
       } else {
         for (const item of items as unknown[]) store.put(item)
@@ -574,6 +655,7 @@ export function buildBackup(
       combos: data.combos,
       suppliers: data.suppliers,
       categories: data.categories,
+      brands: data.brands,
     },
     meta: {
       printer: meta.printer,
@@ -606,16 +688,28 @@ export function parseBackup(input: unknown): GarpozBackup {
     if (!isNonEmptyString(item)) invalidBackupItem('categories', i)
     return (item as string).trim()
   })
-  const products = list<unknown>('products').map((item, i) => {
+  const listedBrands = list<unknown>('brands').map((item, i) => {
+    if (!isNonEmptyString(item)) invalidBackupItem('brands', i)
+    return (item as string).trim()
+  })
+  const unitProducts = list<unknown>('products').map((item, i) => {
     if (
       !isRecord(item) || !isNonEmptyString(item.id) || !isNonEmptyString(item.name) ||
       typeof item.barcode !== 'string' || typeof item.category !== 'string' || typeof item.supplier !== 'string' ||
       !isFiniteNumber(item.salePrice) || !isFiniteNumber(item.cost) || !isFiniteNumber(item.stock) ||
-      !isFiniteNumber(item.minStock) || typeof item.unit !== 'string' || typeof item.active !== 'boolean'
+      !isFiniteNumber(item.minStock) || typeof item.unit !== 'string' || typeof item.active !== 'boolean' ||
+      (item.brand !== undefined && typeof item.brand !== 'string') ||
+      (item.priority !== undefined && !isFiniteNumber(item.priority)) ||
+      (item.createdAt !== undefined && typeof item.createdAt !== 'string')
     ) invalidBackupItem('products', i)
     const rawProduct = item as unknown as Product
     return { ...rawProduct, unit: normalizeProductUnit(rawProduct.unit) }
   })
+  // Los respaldos anteriores (sin catálogo `brands`) derivan sus marcas de los productos.
+  // En ambos casos se eliminan marcas repetidas y se conserva una sola grafía canónica.
+  const normalized = normalizeBrandCatalog(unitProducts, listedBrands)
+  const products = normalized.products
+  const brands = normalized.brands
   const suppliers = list<unknown>('suppliers').map((item, i) => {
     if (
       !isRecord(item) || !isNonEmptyString(item.id) || !isNonEmptyString(item.name) ||
@@ -666,7 +760,8 @@ export function parseBackup(input: unknown): GarpozBackup {
   })
   const isPurchaseLine = (item: unknown) => (
     isRecord(item) && typeof item.productId === 'string' && typeof item.productName === 'string' &&
-    typeof item.barcode === 'string' && isFiniteNumber(item.quantity) && isFiniteNumber(item.unitCost)
+    typeof item.barcode === 'string' && isFiniteNumber(item.quantity) && isFiniteNumber(item.unitCost) &&
+    (item.expiryDate === undefined || (typeof item.expiryDate === 'string' && (item.expiryDate === '' || isValidDateOnly(item.expiryDate))))
   )
   const purchases = list<unknown>('purchases').map((item, i) => {
     if (
@@ -702,7 +797,7 @@ export function parseBackup(input: unknown): GarpozBackup {
     format: BACKUP_FORMAT,
     schemaVersion: typeof input.schemaVersion === 'number' ? input.schemaVersion : SCHEMA_VERSION,
     exportedAt: typeof input.exportedAt === 'string' ? input.exportedAt : new Date().toISOString(),
-    data: { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories },
+    data: { products, sales, purchases, cuts, activity, persons, combos, suppliers, categories, brands },
     meta: {
       printer: isRecord(printerRaw) ? (printerRaw as unknown as PrinterSettings) : null,
       ticketTemplates: migratingTemplates(templatesRaw),
@@ -728,13 +823,15 @@ export async function restoreDatabase(backup: GarpozBackup): Promise<void> {
       const putCollection = (storeName: CollectionStore, items: unknown[]) => {
         const store = tx.objectStore(storeName)
         store.clear()
-        if (storeName === 'categories') {
+        if (NAME_STORES.has(storeName)) {
           for (const name of items as string[]) store.put({ name })
         } else {
           for (const item of items) store.put(item)
         }
       }
-      putCollection('products', backup.data.products)
+      // Aunque el respaldo sea anterior al catálogo de marcas, se normaliza antes de guardar.
+      const normalizedBrands = normalizeBrandCatalog(backup.data.products, backup.data.brands || [])
+      putCollection('products', normalizedBrands.products)
       putCollection('sales', backup.data.sales)
       putCollection('purchases', backup.data.purchases)
       putCollection('cuts', backup.data.cuts)
@@ -743,6 +840,7 @@ export async function restoreDatabase(backup: GarpozBackup): Promise<void> {
       putCollection('combos', backup.data.combos)
       putCollection('suppliers', backup.data.suppliers)
       putCollection('categories', backup.data.categories)
+      putCollection('brands', normalizedBrands.brands)
       const metaStore = tx.objectStore('meta')
       metaStore.put({ key: 'printer', value: backup.meta.printer })
       metaStore.put({ key: 'ticketTemplates', value: backup.meta.ticketTemplates })
